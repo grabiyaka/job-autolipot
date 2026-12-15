@@ -29,7 +29,8 @@ JT To Apply (GET /api/ai/jobs?evaluation=any, старые первыми, вс�
                                    вакансия остаётся applying. Внешняя форма не на https → manual
                  needs_input     → вопросы open, вакансия needs_input
                  manual          → попытка и вакансия manual (аккаунт, вход, капча, Workday…; причина и applyUrl)
-                 closed/not_eligible → вакансия skipped (причина в why)
+                 closed          → вакансия skipped, в JT удаляется (DELETE /api/ai/jobs/:id)
+                 not_eligible    → вакансия skipped, в JT уходит на Manual Apply с причиной
                  blocked/failed/ошибка агента → вакансия failed
                  остановка (Ctrl+C, /stop) или агент недоступен → вакансия снова queued
 ✅ Easy Apply → агент mode=submit, --resume той же сессии
@@ -149,9 +150,18 @@ manual → «подал сам» (--manual-applied, POST …/manual-applied) →
 | внешняя форма агентом (`submit_fresh`) | `company_site` |
 | «подал сам» из `manual` | `company_site_manual` |
 
+## Проверка страницы перед агентом
+
+Перед каждым запуском агента сервис делает обычный GET страницы вакансии (`plugins/job-page-probe.ts`: без cookies,
+браузерный User-Agent, тайм-аут 15 с, не чаще раза в 2 с). Ответ **404 или 410** — вакансия закрыта: попытка `skipped`
+с ценой 0, агент не запускается и в лимит `APPLY_MAX_PER_RUN` не идёт, а в JT вакансия удаляется
+(`DELETE /api/ai/jobs/:id`). Любой другой ответ (200, 403, 429 от LinkedIn, 5xx, сетевая ошибка) — решает агент.
+Если закрытой вакансию увидел агент (`closed`, например «No longer accepting applications»), она тоже удаляется из JT.
+Удаление — best effort, как и передача. С «аккаунт готов» проверки нет.
+
 ## Job-Tracker: передача человеку
 
-Агент не справился — попытка закончилась `manual` или `failed`, который сам не перезаполнится (ошибка агента,
+Агент не справился — попытка закончилась `manual`, `not_eligible` или `failed`, который сам не перезаполнится (ошибка агента,
 `blocked`, ответ не по схеме, «отправка не подтверждена»), — и вакансия связана с JT: `POST /api/ai/jobs/:trackerId/handoff`
 с причиной (`why`) и `applyUrl` (только https). В JT вакансия уходит из To Apply на страницу **Manual Apply**,
 а `listToApply` читает To Apply с `handoff=exclude` и больше её не видит. Остановка, недоступный агент и

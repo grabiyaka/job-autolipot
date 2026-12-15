@@ -59,6 +59,9 @@ export type TrackerHandoffInput = Readonly<{ reason: string; agentName: string; 
 /** `handed_off` (200, also on a repeat); `not_found` (404): the job is no longer in To Apply. */
 export type TrackerHandoffResult = 'handed_off' | 'not_found';
 
+/** `deleted` (200); `not_found` (404): already deleted or not the token user's. */
+export type TrackerRemoveResult = 'deleted' | 'not_found';
+
 /**
  * `created` (201) and `already_applied` (200) both mean "JT has it as APPLIED".
  * `not_found` (404): the job is no longer in To Apply (converted by hand) — not to be retried.
@@ -86,6 +89,8 @@ export interface JobTrackerClient {
   listToApply(cursor?: string | null): Promise<TrackerToApplyPage>;
   /** Moves the job from To Apply to the owner's Manual Apply list in JT. */
   handOff(trackerJobId: string, input: TrackerHandoffInput): Promise<TrackerHandoffResult>;
+  /** Deletes a To Apply row whose vacancy is closed on the job board (`DELETE /api/ai/jobs/:id`). */
+  removeJob(trackerJobId: string): Promise<TrackerRemoveResult>;
   /** Turns the To Apply row into an APPLIED Application; call only after a real submit. */
   markApplied(trackerJobId: string, input: TrackerApplicationInput): Promise<TrackerMarkResult>;
 }
@@ -166,6 +171,8 @@ export interface TrackerApplyApi {
    * page with the reason and the form's link, and stops listing it in To Apply. JT failures are thrown.
    */
   handOff(ownerId: string, trackerJobId: string, details: Readonly<{ reason: string; applyUrl?: string | null }>): Promise<TrackerHandoffResult>;
+  /** The vacancy is closed on the job board: JT deletes the job from To Apply. JT failures are thrown. */
+  removeJob(ownerId: string, trackerJobId: string): Promise<TrackerRemoveResult>;
   /** False when JOB_TRACKER_URL / JOB_TRACKER_TOKEN are not set. */
   readonly configured: boolean;
 }

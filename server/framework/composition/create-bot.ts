@@ -20,7 +20,7 @@ import type { ClaudeAgentConfig } from '../../plugins/claude-agent.js';
 import type { ApplyEnvSettings, HuntEnvSettings, RemoteBrowserEnvSettings } from '../../plugins/environment.js';
 import { remoteBrowser } from '../../plugins/remote-browser.js';
 import { createJobTrackerClient } from '../../plugins/job-tracker.js';
-import { applyBrowserLock, applySettings, claudeApplyAgent, createApplicationService } from './create-applications.js';
+import { applyBrowserLock, applySettings, claudeApplyAgent, createApplicationService, jobPageProbe } from './create-applications.js';
 
 export type BotSettings = Readonly<{
   databaseUrl: string;
@@ -60,6 +60,7 @@ export function createBot(settings: BotSettings) {
     browser: applyBrowserLock,
     settings: applySettings(settings.apply),
     clock,
+    pageProbe: jobPageProbe(),
   });
   return {
     jobs,

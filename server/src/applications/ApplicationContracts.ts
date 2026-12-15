@@ -60,6 +60,17 @@ export interface ApplyAgent {
   run(request: ApplyAgentRequest): Promise<ApplyAgentResult>;
 }
 
+/**
+ * A cheap look at the job page before an agent run. `gone`: the page answers 404/410, the vacancy is closed.
+ * `unknown`: anything else (200, 429, a network error) — the agent decides.
+ */
+export interface JobPageProbe {
+  check(url: string, signal?: AbortSignal): Promise<'gone' | 'unknown'>;
+}
+
+/** No probe (tests, no network): every page goes to the agent. */
+export const noPageProbe: JobPageProbe = { check: async () => 'unknown' };
+
 /** The shared agent Chromium: one task at a time. `acquire` throws when it is busy. */
 export interface ApplyBrowser {
   acquire(task: string): Readonly<{ release(): void }>;

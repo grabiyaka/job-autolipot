@@ -13,7 +13,7 @@ import {
   submitFreshSchema, submitSchema, trackerChannel, usd, withinBudget,
 } from '../src/applications/ApplicationRules.js';
 import type { ApplicationView } from '../src/applications/ApplicationTypes.js';
-import { agentAnswer, agentFailure, createTestApplier, FakeAgent, FakeApplyTracker, linkedinUrl, testApplySettings } from './apply-fixture.js';
+import { agentAnswer, agentFailure, createTestApplier, FakeAgent, FakeApplyTracker, FakePageProbe, linkedinUrl, testApplySettings } from './apply-fixture.js';
 import { createAuthFixture, createTestDatabase, testAuth } from './auth-fixture.js';
 
 describe('ApplicationRules', () => {
@@ -571,6 +571,34 @@ describe('ApplicationService on SQLite with a fake agent and a fake Job-Tracker'
     expect((await jobOf('jt-11')).status).toBe('queued');
     // Filled again on its own (no allowed click): not handed off.
     expect(tracker.handoffs.map((handoff) => handoff.jobId)).toEqual(['jt-10']);
+  });
+
+  it('a 404 job page is skipped without the agent or the run limit and deleted from Job-Tracker', async () => {
+    const probe = new FakePageProbe();
+    probe.gone.add(linkedinUrl(4000000020));
+    probe.gone.add(linkedinUrl(4000000021));
+    applier = createTestApplier(prisma, { tracker, agent, lockPath, pageProbe: probe });
+    tracker.toApply = [row('jt-20', linkedinUrl(4000000020)), row('jt-21', linkedinUrl(4000000021)), row('jt-22', linkedinUrl(4000000022))];
+    agent.steps.push(agentAnswer('ready_to_submit'));
+
+    const report = await applier.applications.fillNext(ownerId, { limit: 1 });
+    expect(report.stopped).toBe('end');
+    expect(report.lines.map((line) => [line.status, line.costMicros])).toEqual([['skipped', 0], ['skipped', 0], ['ready', 20_000]]);
+    expect(report.lines[0]!.note).toMatch(/404/);
+    expect(agent.requests).toHaveLength(1);
+    expect(tracker.removed).toEqual(['jt-20', 'jt-21']);
+    expect((await jobOf('jt-20')).status).toBe('skipped');
+    expect(tracker.handoffs).toEqual([]);
+  });
+
+  it('closed by the agent is deleted from Job-Tracker; not_eligible goes to the owner with the reason', async () => {
+    tracker.toApply = [row('jt-23', linkedinUrl(4000000023)), row('jt-24', linkedinUrl(4000000024))];
+    agent.steps.push(agentAnswer('closed', { summary: 'No longer accepting applications' }), agentAnswer('not_eligible', { summary: 'нужна виза США' }));
+
+    const report = await applier.applications.fillNext(ownerId);
+    expect(report.lines.map((line) => line.status)).toEqual(['skipped', 'skipped']);
+    expect(tracker.removed).toEqual(['jt-23']);
+    expect(tracker.handoffs).toEqual([{ jobId: 'jt-24', input: expect.objectContaining({ reason: expect.stringContaining('нужна виза США') }) }]);
   });
 
   it('a Job-Tracker outage during the handoff does not break applying', async () => {

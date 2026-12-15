@@ -11,10 +11,11 @@ import { createPrismaClient } from '../../plugins/database.js';
 import type { ApplyEnvSettings } from '../../plugins/environment.js';
 import { createJobTrackerClient } from '../../plugins/job-tracker.js';
 import type { JobTrackerConfig } from '../../plugins/job-tracker.js';
+import { createJobPageProbe } from '../../plugins/job-page-probe.js';
 import { AnswerRepository } from '../../src/answers/AnswerRepository.js';
 import { AnswerService } from '../../src/answers/AnswerService.js';
 import { ApplyAgentError } from '../../src/applications/ApplicationContracts.js';
-import type { ApplyAgent, ApplyBrowser, ApplySettings } from '../../src/applications/ApplicationContracts.js';
+import type { ApplyAgent, ApplyBrowser, ApplySettings, JobPageProbe } from '../../src/applications/ApplicationContracts.js';
 import { ApplicationRepository } from '../../src/applications/ApplicationRepository.js';
 import { ApplicationService } from '../../src/applications/ApplicationService.js';
 import { usdToMicros } from '../../src/applications/ApplicationRules.js';
@@ -103,11 +104,18 @@ export type ApplyDependencies = Readonly<{
   browser: ApplyBrowser;
   settings: ApplySettings;
   clock: Clock;
+  /** Checks the job page before an agent run; without it every page goes to the agent. */
+  pageProbe?: JobPageProbe;
 }>;
+
+/** The production probe: 15 s per page, at least 2 s between pages (LinkedIn answers 429 to a quick series). */
+export function jobPageProbe(): JobPageProbe {
+  return createJobPageProbe({ timeoutMs: 15_000, minIntervalMs: 2_000 });
+}
 
 export function createApplicationService(prisma: PrismaClient, deps: ApplyDependencies): ApplicationService {
   const trackers = createTrackerService(prisma, deps.tracker, deps.jobs, deps.users, deps.clock);
-  return new ApplicationService(new ApplicationRepository(prisma), deps.jobs, trackers, deps.answers, deps.agent, deps.browser, deps.clock, deps.settings);
+  return new ApplicationService(new ApplicationRepository(prisma), deps.jobs, trackers, deps.answers, deps.agent, deps.browser, deps.clock, deps.settings, deps.pageProbe);
 }
 
 export type ApplyProcessSettings = Readonly<{
@@ -130,6 +138,7 @@ export function createApplier(databaseUrl: string, settings: ApplyProcessSetting
     browser: applyBrowserLock,
     settings: applySettings(settings.apply),
     clock,
+    pageProbe: jobPageProbe(),
   });
   return {
     applications,

@@ -5,8 +5,8 @@ import type { AnswerApi } from '../answers/AnswerTypes.js';
 import type { JobPipelineApi, PipelineJob } from '../jobs/JobTypes.js';
 import { TrackerError } from '../trackers/TrackerTypes.js';
 import type { TrackerApi, TrackerApplyApi, TrackerProfile } from '../trackers/TrackerTypes.js';
-import { ApplyAgentError } from './ApplicationContracts.js';
-import type { ApplyAgent, ApplyAgentResult, ApplyBrowser, ApplySettings } from './ApplicationContracts.js';
+import { ApplyAgentError, noPageProbe } from './ApplicationContracts.js';
+import type { ApplyAgent, ApplyAgentResult, ApplyBrowser, ApplySettings, JobPageProbe } from './ApplicationContracts.js';
 import type { ApplicationRepository } from './ApplicationRepository.js';
 import {
   appliedByHandNote, applyStartUrl, attemptKind, budgetDayStart, buildApplyPrompt, buildSubmitFreshPrompt, buildSubmitPrompt,
@@ -42,6 +42,7 @@ const retryableStatuses: readonly string[] = [...fillableStatuses, 'failed', 'sk
 /** ❌ is allowed from these attempt statuses. */
 const rejectableStatuses: readonly ApplicationStatus[] = ['ready', 'needs_input', 'manual'];
 const interruptedNote = 'прерван: прошлый запуск не закончился';
+const goneNote = 'вакансия закрыта: страница отвечает 404, удалена из Job-Tracker';
 
 function view(application: StoredApplication): ApplicationView {
   const { sessionId: _session, trackerId: _tracker, jobStatus: _status, trackerChannel: _channel, ...rest } = application;
@@ -64,6 +65,7 @@ export class ApplicationService implements ApplicationApi {
     private readonly browser: ApplyBrowser,
     private readonly clock: Clock,
     private readonly settings: ApplySettings,
+    private readonly pageProbe: JobPageProbe = noPageProbe,
   ) {}
 
   // ── Owner's actions over HTTP ──
@@ -126,6 +128,12 @@ export class ApplicationService implements ApplicationApi {
           continue;
         }
         if (runs >= limit) { stopped = 'limit'; break; }
+        // A closed vacancy costs no agent run and does not count against the limit.
+        if (!options.accountReady && await this.pageProbe.check(applyStartUrl(job.url)!, options.signal) === 'gone') {
+          const attempt = await this.skipGone(ownerId, job);
+          lines.push({ jobId: job.id, title: job.title, company: job.company, applicationId: attempt.id, status: 'skipped', note: goneNote, costMicros: 0 });
+          continue;
+        }
         if (!withinBudget(await this.spentToday(ownerId), this.settings.maxMicrosPerDay)) { stopped = 'budget'; break; }
         profile ??= await this.tracker.profile(ownerId);
         runs++;
@@ -156,6 +164,18 @@ export class ApplicationService implements ApplicationApi {
     });
     await this.jobs.recordApplyStatus(ownerId, job.id, 'manual', notHttpsNote);
     await this.handOff(ownerId, job.id, notHttpsNote, null);
+    return view(await this.owned(ownerId, attempt.id));
+  }
+
+  /** The job page answers 404: a `skipped` attempt without an agent run, and the job leaves Job-Tracker. */
+  private async skipGone(ownerId: string, job: PipelineJob): Promise<ApplicationView> {
+    await this.toApplying(ownerId, job);
+    const attempt = await this.applications.create(ownerId, job.id, this.clock.now());
+    await this.applications.finish(ownerId, attempt.id, ['running'], {
+      status: 'skipped', note: goneNote, finishedAt: this.clock.now(), ...noSpend, kind: attemptKind(null, job.url), applyUrl: webPageUrl(job.url),
+    });
+    await this.jobs.recordApplyStatus(ownerId, job.id, 'skipped', goneNote);
+    await this.removeFromTracker(ownerId, job.id);
     return view(await this.owned(ownerId, attempt.id));
   }
 
@@ -237,7 +257,11 @@ export class ApplicationService implements ApplicationApi {
       }),
     });
     if (decision.job) await this.jobs.recordApplyStatus(ownerId, job.id, decision.job, decision.note);
-    if (decision.job === 'manual' || decision.job === 'failed') await this.handOff(ownerId, job.id, decision.note, applyUrl);
+    // Closed on the job board: deleted from To Apply. Anything else the agent cannot apply to goes to the owner with the reason.
+    if (answer?.outcome === 'closed') await this.removeFromTracker(ownerId, job.id);
+    else if (decision.job === 'manual' || decision.job === 'failed' || answer?.outcome === 'not_eligible') {
+      await this.handOff(ownerId, job.id, decision.note, applyUrl);
+    }
     const questions = answer && decision.application === 'needs_input'
       ? await this.applications.createQuestions(attempt.id, questionTexts(answer), this.clock.now())
       : [];
@@ -395,7 +419,8 @@ export class ApplicationService implements ApplicationApi {
       ...(answer.applyUrl ? { applyUrl: answer.applyUrl } : {}),
     });
     if (decision.job) await this.jobs.recordApplyStatus(ownerId, attempt.jobId, decision.job, decision.note);
-    if (decision.job === 'manual' || decision.job === 'failed') {
+    if (answer.outcome === 'closed') await this.removeFromTracker(ownerId, attempt.jobId);
+    else if (decision.job === 'manual' || decision.job === 'failed' || answer.outcome === 'not_eligible') {
       await this.handOff(ownerId, attempt.jobId, decision.note, answer.applyUrl ?? attempt.applyUrl);
     }
     if (decision.application === 'needs_input') await this.applications.createQuestions(attempt.id, questionTexts(answer), this.clock.now());
@@ -472,6 +497,18 @@ export class ApplicationService implements ApplicationApi {
     if (!job?.trackerId) return;
     try {
       await this.tracker.handOff(ownerId, job.trackerId, { reason, applyUrl: httpsPageUrl(applyUrl) });
+    } catch (error) {
+      if (!(error instanceof TrackerError) && !(error instanceof ApplicationError)) throw error;
+    }
+  }
+
+  /** The vacancy is closed: Job-Tracker deletes it from To Apply. Best effort, like handOff. */
+  private async removeFromTracker(ownerId: string, jobId: string): Promise<void> {
+    if (!this.tracker.configured) return;
+    const job = await this.jobs.findById(ownerId, jobId);
+    if (!job?.trackerId) return;
+    try {
+      await this.tracker.removeJob(ownerId, job.trackerId);
     } catch (error) {
       if (!(error instanceof TrackerError) && !(error instanceof ApplicationError)) throw error;
     }

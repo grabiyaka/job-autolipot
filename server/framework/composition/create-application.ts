@@ -16,7 +16,7 @@ import { AnswerService } from '../../src/answers/AnswerService.js';
 import { AnswerRepository } from '../../src/answers/AnswerRepository.js';
 import type { ApplicationService } from '../../src/applications/ApplicationService.js';
 import type { ApplyAgent, ApplySettings } from '../../src/applications/ApplicationContracts.js';
-import { applyBrowserLock, createApplicationService } from './create-applications.js';
+import { applyBrowserLock, createApplicationService, jobPageProbe } from './create-applications.js';
 
 export interface Application {
   users: UserApi;
@@ -42,7 +42,7 @@ export function createApplication(prisma: PrismaClient, clock: Clock, identifier
   const trackers = createTrackerService(prisma, tracker, jobs, users, clock);
   const answers = new AnswerService(new AnswerRepository(prisma));
   const applications = createApplicationService(prisma, {
-    jobs, answers, users, tracker, agent: apply.agent, browser: applyBrowserLock, settings: apply.settings, clock,
+    jobs, answers, users, tracker, agent: apply.agent, browser: applyBrowserLock, settings: apply.settings, clock, pageProbe: jobPageProbe(),
   });
   return { users, jobs, searches, trackers, answers, applications };
 }

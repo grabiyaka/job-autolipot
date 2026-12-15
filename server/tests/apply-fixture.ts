@@ -4,12 +4,12 @@ import { createApplicationService } from '../framework/composition/create-applic
 import { AnswerRepository } from '../src/answers/AnswerRepository.js';
 import { AnswerService } from '../src/answers/AnswerService.js';
 import { ApplyAgentError } from '../src/applications/ApplicationContracts.js';
-import type { ApplyAgent, ApplyAgentRequest, ApplyAgentResult, ApplySettings } from '../src/applications/ApplicationContracts.js';
+import type { ApplyAgent, ApplyAgentRequest, ApplyAgentResult, ApplySettings, JobPageProbe } from '../src/applications/ApplicationContracts.js';
 import { JobRepository } from '../src/jobs/JobRepository.js';
 import { JobService } from '../src/jobs/JobService.js';
 import { TrackerError } from '../src/trackers/TrackerTypes.js';
 import type {
-  JobTrackerClient, TrackerApplicationInput, TrackerHandoffInput, TrackerHandoffResult, TrackerMarkResult, TrackerProfileContext, TrackerToApplyJob, TrackerToApplyPage,
+  JobTrackerClient, TrackerApplicationInput, TrackerHandoffInput, TrackerHandoffResult, TrackerMarkResult, TrackerRemoveResult, TrackerProfileContext, TrackerToApplyJob, TrackerToApplyPage,
 } from '../src/trackers/TrackerTypes.js';
 
 /** Fakes for applying: an in-memory Job-Tracker, a scripted agent and a service on the test database. */
@@ -24,6 +24,7 @@ export class FakeApplyTracker implements JobTrackerClient {
   markMode: 'created' | 'already_applied' | 'not_found' | 'conflict' | 'down' = 'created';
   handoffs: { jobId: string; input: TrackerHandoffInput }[] = [];
   handoffDown = false;
+  removed: string[] = [];
 
   async whoami() { return { user: { id: 'jt-user', email: this.email, name: null } }; }
   async profileContext(): Promise<TrackerProfileContext> {
@@ -45,6 +46,13 @@ export class FakeApplyTracker implements JobTrackerClient {
     if (!this.toApply.some((item) => item.id === jobId)) return 'not_found';
     this.handoffs = [...this.handoffs.filter((handoff) => handoff.jobId !== jobId), { jobId, input }];
     return 'handed_off';
+  }
+  async removeJob(jobId: string): Promise<TrackerRemoveResult> {
+    if (this.handoffDown) throw new TrackerError('unavailable', 'Job-Tracker недоступен.');
+    if (!this.toApply.some((item) => item.id === jobId)) return 'not_found';
+    this.toApply = this.toApply.filter((item) => item.id !== jobId);
+    this.removed.push(jobId);
+    return 'deleted';
   }
   async markApplied(jobId: string, input: TrackerApplicationInput): Promise<TrackerMarkResult> {
     this.marks.push({ jobId, input });
@@ -90,10 +98,20 @@ export const agentAnswer = (outcome: string, extra: Record<string, unknown> = {}
 export const agentFailure = (message: string, aborted = false) => () =>
   new ApplyAgentError(message, { tokens: { input: 10, cacheRead: 0, output: 1 }, costMicros: 500 }, { aborted });
 
+/** Job pages that answer 404; every check is recorded. */
+export class FakePageProbe implements JobPageProbe {
+  gone = new Set<string>();
+  checked: string[] = [];
+  async check(url: string) {
+    this.checked.push(url);
+    return this.gone.has(url) ? 'gone' as const : 'unknown' as const;
+  }
+}
+
 export const testApplySettings: ApplySettings = { cvPath: '/srv/agent-files/agent-run/files/cv.pdf', maxPerRun: 5, maxMicrosPerDay: 500_000, autoSubmit: false };
 
 export function createTestApplier(prisma: PrismaClient, options: Readonly<{
-  tracker: JobTrackerClient | null; agent: ApplyAgent; lockPath: string; settings?: ApplySettings; now?: () => Date;
+  tracker: JobTrackerClient | null; agent: ApplyAgent; lockPath: string; settings?: ApplySettings; now?: () => Date; pageProbe?: JobPageProbe;
 }>) {
   const jobs = new JobService(new JobRepository(prisma));
   const answers = new AnswerService(new AnswerRepository(prisma));
@@ -104,6 +122,7 @@ export function createTestApplier(prisma: PrismaClient, options: Readonly<{
     browser: { acquire: (task) => acquireBrowserLock({ task, path: options.lockPath }) },
     settings: options.settings ?? testApplySettings,
     clock: { now: options.now ?? (() => new Date()) },
+    ...(options.pageProbe ? { pageProbe: options.pageProbe } : {}),
   });
   return { applications, jobs, answers };
 }
