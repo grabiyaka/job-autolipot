@@ -119,7 +119,8 @@ npm run browser:check -- --open https://www.linkedin.com/jobs/   # видна с
    `ollama pull qwen3.5:4b` (или та, что в `OLLAMA_MODEL`).
 2. В Job-Tracker заполнен профиль и создан токен:
    `npm run cli -- auth tokens create … --scopes ai:profile:read,ai:jobs:read,ai:jobs:write,ai:jobs:evaluate`
-   (команда репозитория Job-Tracker). URL и токен — в `JOB_TRACKER_URL` и `JOB_TRACKER_TOKEN`.
+   (команда репозитория Job-Tracker). Подаче нужен ещё `ai:applications:write`, командам со страницы JT —
+   `ai:autopilot` ([job-tracker-remote.md](job-tracker-remote.md)). URL и токен — в `JOB_TRACKER_URL` и `JOB_TRACKER_TOKEN`.
 3. Email пользователя autopilot должен совпадать с email владельца токена в JT: так пользователь
    «привязан». Проверка: `GET /api/tracker/status` → `linked: true` ([trackers.md](trackers.md)).
 

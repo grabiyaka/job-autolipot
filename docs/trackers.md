@@ -11,6 +11,7 @@
 
 `JOB_TRACKER_URL` и `JOB_TRACKER_TOKEN` в `.env`. Токен создаётся в JT командой
 `npm run cli -- auth tokens create` со scopes `ai:profile:read,ai:jobs:read,ai:jobs:write,ai:jobs:evaluate`.
+Подаче нужен ещё `ai:applications:write`, командам со страницы JT — `ai:autopilot` ([job-tracker-remote.md](job-tracker-remote.md)).
 Пока хотя бы одна переменная не задана, приложение работает, а домен отвечает 503 `TRACKER_NOT_CONFIGURED`.
 
 Токен принадлежит одному пользователю JT. Работать с JT может только пользователь autopilot с тем же email

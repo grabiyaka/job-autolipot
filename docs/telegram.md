@@ -45,7 +45,8 @@ SIGTERM или Ctrl+C останавливает таймер расписани
 | `REMOTE_BROWSER_PORT` | `3420` | локальный порт страницы браузера; слушает только `127.0.0.1` |
 
 Бот использует те же настройки, что и CLI: `DATABASE_URL`, `AGENT_BROWSER_SOCKET`, `OLLAMA_*`,
-`JOB_TRACKER_*`.
+`JOB_TRACKER_*`. С `JOB_TRACKER_*` и scope `ai:autopilot` у токена бот ещё принимает задачи со страницы
+Job-Tracker — [job-tracker-remote.md](job-tracker-remote.md).
 
 ## Кто может командовать ✅
 
@@ -204,6 +205,8 @@ SIGTERM или Ctrl+C останавливает таймер расписани
 
 ## Одна задача за раз ✅
 
+- Задачи со страницы Job-Tracker идут через тот же `TaskRunner`: «занято» общее, `/stop` останавливает и их,
+  а их итог приходит в Telegram как после `/run` ([job-tracker-remote.md](job-tracker-remote.md)).
 - Внутри бота одновременно идёт только одна задача. Новый запуск, ручной или плановый, получает
   ответ «занято: cycle, запущено N мин назад». Такой запуск попадает в историю со статусом `busy`.
 - Для браузера бот берёт тот же файловый lock `server/data/browser.lock`, что и CLI
@@ -256,8 +259,9 @@ HTTP API у расписаний нет: управление идёт толь�
 
 | Файл | Что делает |
 |---|---|
-| `server/scripts/bot.ts` | точка входа: настройки, сборка, long polling, остановка по SIGTERM/SIGINT |
+| `server/scripts/bot.ts` | точка входа: настройки, сборка, long polling Telegram и опрос Job-Tracker, остановка по SIGTERM/SIGINT |
 | `server/scripts/bot-runtime.ts` | `TaskRunner` (одна задача, lock, `task_runs`, отчёт), `Scheduler`, `TelegramBot` (команды и кнопки) |
+| `server/scripts/bot-remote.ts` | опрос очереди Job-Tracker: команды `run` / `stop` со страницы ([job-tracker-remote.md](job-tracker-remote.md)) |
 | `server/scripts/bot-commands.ts` | разбор команд, флагов и данных кнопок, тексты ответов |
 | `server/scripts/pipeline-tasks.ts` | общие с CLI прогоны `collect` / `score` / `cycle` / `hunt` |
 | `server/framework/composition/create-hunter.ts` | сбор через агента для `hunt` ([hunt.md](hunt.md)) |

@@ -24,6 +24,7 @@
 | [jobs.md](jobs.md) | домен `jobs`: статусы вакансии и переходы, HTTP API `/api/jobs`, API для этапов конвейера |
 | [trackers.md](trackers.md) | интеграция с Job-Tracker: настройка токена, откуда берётся профиль для оценки, отправка `queued` вакансий в To Apply |
 | [telegram.md](telegram.md) | Telegram-бот и расписание: команды, настройки `.env`, «одна задача за раз» и lock браузера, отчёты, деплой под systemd |
+| [job-tracker-remote.md](job-tracker-remote.md) | Команды со страницы Job-Tracker: опрос очереди JT ботом, `run` / `stop`, heartbeat, scope `ai:autopilot` |
 | [applications.md](applications.md) | Подача: To Apply → агент → стоп перед Submit → ✅ → отметка в JT; статусы, вопросы агента, лимиты, CLI и HTTP |
 
 Этап 2 «Отбор» (оценка через Ollama) описан в [overview.md, раздел 4.2](overview.md#42-отбор-), отдельного файла нет.
