@@ -176,3 +176,48 @@ export interface TrackerApplyApi {
   /** False when JOB_TRACKER_URL / JOB_TRACKER_TOKEN are not set. */
   readonly configured: boolean;
 }
+
+// ── Commands from the Job-Tracker page (the bot polls them, docs/job-tracker-remote.md) ──
+
+export const autopilotCommandKinds = ['run', 'stop'] as const;
+export type AutopilotCommandKind = typeof autopilotCommandKinds[number];
+export const autopilotCommandStatuses = ['queued', 'running', 'done', 'failed', 'cancelled'] as const;
+export type AutopilotCommandStatus = typeof autopilotCommandStatuses[number];
+
+/**
+ * A command the owner queued on JT's autopilot page. `task` and `options` are what JT checked; the bot
+ * checks them again before running. `output` is plain text, no HTML.
+ */
+export type AutopilotCommand = Readonly<{
+  id: string;
+  kind: AutopilotCommandKind;
+  task: string | null;
+  options: unknown;
+  status: AutopilotCommandStatus;
+  output: string;
+  createdAt: string;
+  claimedAt: string | null;
+  finishedAt: string | null;
+}>;
+
+/** Body of `POST /api/ai/autopilot/poll`: the bot's heartbeat with what it runs now. */
+export type AutopilotHeartbeat = Readonly<{
+  /** True only on the first poll after the bot started: JT fails the commands left `running`. */
+  startup: boolean;
+  runningTask: string | null;
+  runningSince: string | null;
+  detail: string | null;
+}>;
+
+/** Body of `PATCH /api/ai/autopilot/commands/:id`; `appendOutput` goes after the text already there. */
+export type AutopilotCommandUpdate = Readonly<{ status?: 'running' | 'done' | 'failed'; appendOutput?: string }>;
+
+/**
+ * The autopilot part of JT's AI API (scope `ai:autopilot`). Failures are thrown as TrackerError:
+ * 403 (the token lacks the scope) is `unauthorized`, 404/409 on update (not this owner's or already finished) `rejected`.
+ */
+export interface AutopilotCommandClient {
+  /** Sends the heartbeat and claims the next queued command (stop before run); null when there is none. */
+  poll(heartbeat: AutopilotHeartbeat, signal?: AbortSignal): Promise<AutopilotCommand | null>;
+  update(commandId: string, update: AutopilotCommandUpdate): Promise<void>;
+}
