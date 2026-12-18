@@ -70,7 +70,7 @@ async function main(): Promise<void> {
         stop: () => bot.runner.stop(),
         active: () => bot.runner.active,
         progressText: () => bot.runner.progressText(),
-      }, { out: consoleOutput, pause })
+      }, { owner, service: app.searches }, { out: consoleOutput, pause, now: () => new Date() })
       : null;
     if (!remote) consoleOutput.warn('Job-Tracker не настроен (JOB_TRACKER_URL, JOB_TRACKER_TOKEN): команды со страницы Job-Tracker выключены.');
 

@@ -179,26 +179,47 @@ export interface TrackerApplyApi {
 
 // ── Commands from the Job-Tracker page (the bot polls them, docs/job-tracker-remote.md) ──
 
-export const autopilotCommandKinds = ['run', 'stop'] as const;
+export const autopilotCommandKinds = ['run', 'stop', 'searchAdd', 'searchToggle', 'searchDelete'] as const;
 export type AutopilotCommandKind = typeof autopilotCommandKinds[number];
 export const autopilotCommandStatuses = ['queued', 'running', 'done', 'failed', 'cancelled'] as const;
 export type AutopilotCommandStatus = typeof autopilotCommandStatuses[number];
 
 /**
  * A command the owner queued on JT's autopilot page. `task` and `options` are what JT checked; the bot
- * checks them again before running. `output` is plain text, no HTML.
+ * checks them again before running. `payload` carries a search command's fields (`{}` for run and stop).
+ * `output` is plain text, no HTML.
  */
 export type AutopilotCommand = Readonly<{
   id: string;
   kind: AutopilotCommandKind;
   task: string | null;
   options: unknown;
+  payload: unknown;
   status: AutopilotCommandStatus;
   output: string;
   createdAt: string;
   claimedAt: string | null;
   finishedAt: string | null;
 }>;
+
+/** The last run of a saved hunt search as JT shows it. */
+export type HuntSearchLastRun = Readonly<{ startedAt: string; created: number; described: number; stopped: string; error: string | null }>;
+
+/** One saved agent search (`source: agent`) of the owner in the snapshot JT keeps for its page. */
+export type HuntSearchSnapshot = Readonly<{
+  id: string;
+  site: string;
+  siteLabel: string;
+  keywords: string;
+  location: string | null;
+  includeTitle: readonly string[];
+  excludeTitle: readonly string[];
+  enabled: boolean;
+  lastRun: HuntSearchLastRun | null;
+}>;
+
+/** JT keeps at most this many searches in the snapshot. */
+export const huntSearchSnapshotLimit = 200;
 
 /** Body of `POST /api/ai/autopilot/poll`: the bot's heartbeat with what it runs now. */
 export type AutopilotHeartbeat = Readonly<{
@@ -207,6 +228,8 @@ export type AutopilotHeartbeat = Readonly<{
   runningTask: string | null;
   runningSince: string | null;
   detail: string | null;
+  /** The owner's agent searches; left out, JT keeps the snapshot it has. */
+  searches?: readonly HuntSearchSnapshot[];
 }>;
 
 /** Body of `PATCH /api/ai/autopilot/commands/:id`; `appendOutput` goes after the text already there. */

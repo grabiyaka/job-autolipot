@@ -1,7 +1,12 @@
+import type { Actor } from '../framework/core/actor.js';
 import { isPipelineTask, taskOptions } from '../src/schedules/ScheduleService.js';
 import type { PipelineTask, TaskOptions } from '../src/schedules/ScheduleService.js';
-import { TrackerError } from '../src/trackers/TrackerTypes.js';
-import type { AutopilotCommand, AutopilotCommandClient, AutopilotCommandUpdate, AutopilotHeartbeat } from '../src/trackers/TrackerTypes.js';
+import { agentSiteLabel, agentSourceId } from '../src/searches/AgentSites.js';
+import type { Search, SearchInput, SearchRun, SearchService } from '../src/searches/SearchService.js';
+import { huntSearchSnapshotLimit, TrackerError } from '../src/trackers/TrackerTypes.js';
+import type {
+  AutopilotCommand, AutopilotCommandClient, AutopilotCommandUpdate, AutopilotHeartbeat, HuntSearchSnapshot,
+} from '../src/trackers/TrackerTypes.js';
 import { reportPlainText } from './bot-runtime.js';
 import type { TaskOutcome } from './bot-runtime.js';
 import type { PipelineOutput } from './pipeline-tasks.js';
@@ -23,11 +28,19 @@ export type RemoteRunner = Readonly<{
   progressText(): string | null;
 }>;
 
+/** The owner's saved searches as the page changes them: the agent ones only (`source: agent`). */
+export type RemoteSearches = Readonly<{
+  owner: Actor;
+  service: Pick<SearchService, 'list' | 'create' | 'update' | 'remove' | 'runs'>;
+}>;
+
 export type RemoteCommandSettings = Readonly<{
   /** Pause between polls, ms (5 s). */
   intervalMs?: number;
   /** The longest pause after repeated network errors, ms (60 s). */
   maxBackoffMs?: number;
+  /** The search snapshot goes to JT at least this often, ms (60 s); also at startup and after every search command. */
+  searchesEveryMs?: number;
   /** Attempts of the final update of a command before it is left to JT (the next bot start fails it). */
   finishAttempts?: number;
 }>;
@@ -62,15 +75,65 @@ export const finalStatus = (outcome: TaskOutcome): 'done' | 'failed' =>
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+/** One agent search with its latest run, as JT's page shows it. */
+export function huntSearchSnapshot(search: Search, lastRun: SearchRun | null): HuntSearchSnapshot {
+  return {
+    id: search.id,
+    site: search.site ?? '',
+    siteLabel: agentSiteLabel(search.site),
+    keywords: search.keywords,
+    location: search.location,
+    includeTitle: search.includeTitle,
+    excludeTitle: search.excludeTitle,
+    enabled: search.enabled,
+    lastRun: lastRun
+      ? { startedAt: lastRun.startedAt, created: lastRun.created, described: lastRun.described, stopped: lastRun.stopped, error: lastRun.error }
+      : null,
+  };
+}
+
+/** «indeed — node.js (Ireland)» for the command's output. */
+const searchName = (search: Pick<Search, 'site' | 'keywords' | 'location'>): string =>
+  `${agentSiteLabel(search.site)} — ${search.keywords}${search.location ? ` (${search.location})` : ''}`;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const stringList = (value: unknown): string[] | null =>
+  value === undefined || value === null ? [] : Array.isArray(value) && value.every((item): item is string => typeof item === 'string') ? value : null;
+
+/** `searchAdd` payload → the same input as `/search @site …`; the site, keywords and words are checked by SearchService. */
+export function searchAddInput(payload: unknown): SearchInput | { error: string } {
+  if (!isRecord(payload)) return { error: 'Нет данных поиска.' };
+  const { site, keywords, location } = payload;
+  const includeTitle = stringList(payload.includeTitle);
+  const excludeTitle = stringList(payload.excludeTitle);
+  if (typeof site !== 'string' || !site.trim()) return { error: 'Укажите сайт: indeed, djinni, remoteok, wellfound или https-адрес.' };
+  if (typeof keywords !== 'string') return { error: 'Укажите ключевые слова поиска.' };
+  if (location !== undefined && location !== null && typeof location !== 'string') return { error: 'Локация — строка.' };
+  if (!includeTitle || !excludeTitle) return { error: 'Слова в названии — список строк.' };
+  return { source: agentSourceId, site, keywords, location: location ?? null, includeTitle, excludeTitle };
+}
+
+/** `searchToggle` / `searchDelete` payload: the search id and, for a toggle, the new state. */
+function searchTarget(payload: unknown, toggle: boolean): { searchId: string; enabled: boolean } | { error: string } {
+  if (!isRecord(payload) || typeof payload.searchId !== 'string' || !payload.searchId) return { error: 'Не указан поиск (searchId).' };
+  if (toggle && typeof payload.enabled !== 'boolean') return { error: 'enabled — да или нет.' };
+  return { searchId: payload.searchId, enabled: payload.enabled === true };
+}
+
 export class TrackerCommandPoller {
   private startup = true;
   private runs = new Set<Promise<void>>();
   private disabled = false;
+  /** When the search snapshot last reached JT; null — not yet, or a search command changed it since. */
+  private searchesSentAt: number | null = null;
 
   constructor(
     private readonly client: AutopilotCommandClient,
     private readonly runner: RemoteRunner,
-    private readonly runtime: Readonly<{ out: PipelineOutput; pause: Pause }>,
+    private readonly searches: RemoteSearches,
+    private readonly runtime: Readonly<{ out: PipelineOutput; pause: Pause; now: () => Date }>,
     private readonly settings: RemoteCommandSettings = {},
   ) {}
 
@@ -92,10 +155,12 @@ export class TrackerCommandPoller {
     let failing = false;
     while (!signal.aborted) {
       try {
-        await this.pollOnce(signal);
+        const again = await this.pollOnce(signal);
         if (failing) this.runtime.out.line('Job-Tracker: связь восстановлена, команды со страницы снова принимаются.');
         failing = false;
         delay = interval;
+        // After a search command the new snapshot goes at once.
+        if (again) continue;
       } catch (error) {
         if (signal.aborted) return;
         if (error instanceof TrackerError && error.kind === 'unauthorized') {
@@ -113,23 +178,90 @@ export class TrackerCommandPoller {
     }
   }
 
-  /** One heartbeat; a command that came with it is handled (a run is started, not awaited). */
-  async pollOnce(signal?: AbortSignal): Promise<void> {
-    const command = await this.client.poll(this.heartbeat(), signal);
-    // JT has seen the startup flag only once the request went through.
+  /**
+   * One heartbeat; a command that came with it is handled (a run is started, not awaited).
+   * True when a search command changed the searches: the caller polls again at once with the new snapshot.
+   */
+  async pollOnce(signal?: AbortSignal): Promise<boolean> {
+    const heartbeat = await this.heartbeat();
+    const command = await this.client.poll(heartbeat, signal);
+    // JT has seen the startup flag and the snapshot only once the request went through.
     this.startup = false;
-    if (command) await this.handle(command);
+    if (heartbeat.searches) this.searchesSentAt = this.runtime.now().getTime();
+    if (!command) return false;
+    if (command.kind === 'searchAdd' || command.kind === 'searchToggle' || command.kind === 'searchDelete') {
+      await this.searchCommand(command);
+      this.searchesSentAt = null;
+      return true;
+    }
+    await this.handle(command);
+    return false;
   }
 
-  private heartbeat(): AutopilotHeartbeat {
+  private async heartbeat(): Promise<AutopilotHeartbeat> {
     const active = this.runner.active();
     const detail = active ? this.runner.progressText() : null;
+    const searches = this.searchesDue() ? await this.searchSnapshot() : null;
     return {
       startup: this.startup,
       runningTask: active?.task ?? null,
       runningSince: active?.startedAt.toISOString() ?? null,
       detail: detail && detail.length > detailMaxLength ? `${detail.slice(0, detailMaxLength - 1)}…` : detail,
+      ...(searches ? { searches } : {}),
     };
+  }
+
+  private searchesDue(): boolean {
+    if (this.startup || this.searchesSentAt === null) return true;
+    return this.runtime.now().getTime() - this.searchesSentAt >= (this.settings.searchesEveryMs ?? 60_000);
+  }
+
+  /** The owner's agent searches with their latest runs; null (no snapshot this time) when the database fails. */
+  private async searchSnapshot(): Promise<HuntSearchSnapshot[] | null> {
+    const { owner, service } = this.searches;
+    try {
+      const agent = (await service.list(owner)).filter((search) => search.source === agentSourceId).slice(0, huntSearchSnapshotLimit);
+      const snapshot: HuntSearchSnapshot[] = [];
+      for (const search of agent) snapshot.push(huntSearchSnapshot(search, (await service.runs(owner, search.id, 1))[0] ?? null));
+      return snapshot;
+    } catch (error) {
+      this.runtime.out.warn(`Job-Tracker: снимок поисков не собран — ${message(error)}`);
+      return null;
+    }
+  }
+
+  /**
+   * searchAdd / searchToggle / searchDelete run at once, even while a task runs: they only touch the database.
+   * Only agent searches are changed from the page; LinkedIn searches stay in Telegram.
+   */
+  private async searchCommand(command: AutopilotCommand): Promise<void> {
+    const { owner, service } = this.searches;
+    try {
+      if (command.kind === 'searchAdd') {
+        const input = searchAddInput(command.payload);
+        if ('error' in input) { await this.finish(command.id, { status: 'failed', appendOutput: input.error }); return; }
+        const search = await service.create(owner, input);
+        await this.finish(command.id, { status: 'done', appendOutput: `Поиск добавлен: ${searchName(search)}` });
+        return;
+      }
+      const target = searchTarget(command.payload, command.kind === 'searchToggle');
+      if ('error' in target) { await this.finish(command.id, { status: 'failed', appendOutput: target.error }); return; }
+      const search = (await service.list(owner)).find((candidate) => candidate.id === target.searchId);
+      if (!search) { await this.finish(command.id, { status: 'failed', appendOutput: 'Поиск не найден.' }); return; }
+      if (search.source !== agentSourceId) {
+        await this.finish(command.id, { status: 'failed', appendOutput: 'Со страницы меняются только поиски через агента; этот — в Telegram (/searches).' });
+        return;
+      }
+      if (command.kind === 'searchDelete') {
+        await service.remove(owner, search.id);
+        await this.finish(command.id, { status: 'done', appendOutput: `Поиск удалён: ${searchName(search)}` });
+        return;
+      }
+      await service.update(owner, search.id, { enabled: target.enabled });
+      await this.finish(command.id, { status: 'done', appendOutput: `Поиск ${target.enabled ? 'включён' : 'выключен'}: ${searchName(search)}` });
+    } catch (error) {
+      await this.finish(command.id, { status: 'failed', appendOutput: message(error) });
+    }
   }
 
   private async handle(command: AutopilotCommand): Promise<void> {

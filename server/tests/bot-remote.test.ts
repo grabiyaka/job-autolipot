@@ -4,7 +4,10 @@ import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createAutopilotCommandClient } from '../plugins/job-tracker.js';
 import { TrackerCommandPoller, startedText } from '../scripts/bot-remote.js';
-import type { RemoteRunner } from '../scripts/bot-remote.js';
+import type { RemoteRunner, RemoteSearches } from '../scripts/bot-remote.js';
+import { ApplicationError } from '../framework/core/errors.js';
+import { searchFields } from '../src/searches/SearchRules.js';
+import type { Search, SearchRun } from '../src/searches/SearchService.js';
 import { reportPlainText } from '../scripts/bot-runtime.js';
 import type { TaskOutcome } from '../scripts/bot-runtime.js';
 import type { PipelineTask, TaskOptions } from '../src/schedules/ScheduleService.js';
@@ -12,7 +15,7 @@ import { TrackerError } from '../src/trackers/TrackerTypes.js';
 import type { AutopilotCommand, AutopilotCommandClient, AutopilotCommandUpdate, AutopilotHeartbeat } from '../src/trackers/TrackerTypes.js';
 
 const command = (overrides: Partial<AutopilotCommand> = {}): AutopilotCommand => ({
-  id: 'c1', kind: 'run', task: 'cycle', options: {}, status: 'running', output: '',
+  id: 'c1', kind: 'run', task: 'cycle', options: {}, payload: {}, status: 'running', output: '',
   createdAt: '2026-12-18T10:00:00.000Z', claimedAt: '2026-12-18T10:00:01.000Z', finishedAt: null, ...overrides,
 });
 
@@ -68,15 +71,56 @@ function fakeOutput() {
   return { out: { line: (text: string) => { lines.push(text); }, warn: (text: string) => { warnings.push(text); }, step: () => undefined }, lines, warnings };
 }
 
-function setup(script: (AutopilotCommand | null | Error)[] = []) {
+const search = (overrides: Partial<Search> = {}): Search => ({
+  id: 's1', source: 'agent', site: 'indeed', keywords: 'node.js', location: 'Ireland', includeTitle: ['node'], excludeTitle: ['java'],
+  easyApplyOnly: false, enabled: true, createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z', ...overrides,
+});
+
+const searchRun = (overrides: Partial<SearchRun> = {}): SearchRun => ({
+  id: 'r1', pages: 2, seen: 10, fresh: 4, filtered: 1, created: 3, duplicates: 0, invalid: 0, described: 3, costMicros: 300_000,
+  stopped: 'end', error: null, startedAt: '2026-12-17T09:00:00.000Z', finishedAt: '2026-12-17T09:05:00.000Z', ...overrides,
+});
+
+/** The owner's searches in memory; create checks the fields with the same rules as SearchService (no source modules). */
+function fakeSearches(initial: Search[] = []) {
+  const items = [...initial];
+  const runs = new Map<string, SearchRun[]>();
+  let next = 1;
+  const notFound = () => new ApplicationError('SEARCH_NOT_FOUND', 'Поиск не найден.', 404);
+  const service: RemoteSearches['service'] = {
+    list: async () => [...items],
+    create: async (_actor, input) => {
+      const created = search({ ...searchFields(input, []), id: `new${next++}`, enabled: input.enabled ?? true });
+      items.push(created);
+      return created;
+    },
+    update: async (_actor, id, change) => {
+      const index = items.findIndex((item) => item.id === id);
+      if (index < 0) throw notFound();
+      items[index] = { ...items[index]!, enabled: change.enabled ?? items[index]!.enabled };
+      return items[index]!;
+    },
+    remove: async (_actor, id) => {
+      const index = items.findIndex((item) => item.id === id);
+      if (index < 0) throw notFound();
+      items.splice(index, 1);
+    },
+    runs: async (_actor, id, limit = 20) => (runs.get(id) ?? []).slice(0, limit),
+  };
+  return { searches: { owner: { id: 'u1', role: 'user' }, service } satisfies RemoteSearches, items, runs };
+}
+
+function setup(script: (AutopilotCommand | null | Error)[] = [], initialSearches: Search[] = []) {
   const jt = fakeClient(script);
   const runner = fakeRunner();
   const output = fakeOutput();
   const pauses: number[] = [];
-  const poller = new TrackerCommandPoller(jt.client, runner.runner, {
-    out: output.out, pause: async (ms) => { pauses.push(ms); },
+  const clock = { now: new Date('2026-12-18T10:00:00.000Z') };
+  const store = fakeSearches(initialSearches);
+  const poller = new TrackerCommandPoller(jt.client, runner.runner, store.searches, {
+    out: output.out, pause: async (ms) => { pauses.push(ms); }, now: () => clock.now,
   });
-  return { jt, runner, output, pauses, poller };
+  return { jt, runner, output, pauses, poller, clock, store };
 }
 
 describe('Job-Tracker command poller on fakes', () => {
@@ -154,7 +198,7 @@ describe('Job-Tracker command poller on fakes', () => {
     runner.setActive({ task: 'cycle', startedAt: new Date('2026-12-18T10:00:02.000Z') });
     await poller.pollOnce();
     expect(jt.heartbeats).toEqual([
-      { startup: true, runningTask: null, runningSince: null, detail: null },
+      { startup: true, runningTask: null, runningSince: null, detail: null, searches: [] },
       { startup: false, runningTask: 'cycle', runningSince: '2026-12-18T10:00:02.000Z', detail: 'cycle: скоринг 12/40' },
     ]);
   });
@@ -207,6 +251,110 @@ describe('Job-Tracker command poller on fakes', () => {
     expect(output.warnings.at(-1)).toContain('итог команды c2 не отправлен');
   });
 
+  it('sends the agent searches with their last run at startup, then not before 60 s', async () => {
+    const { jt, poller, clock, store } = setup([], [
+      search(), search({ id: 's2', source: 'linkedin', site: null }),
+      search({ id: 's3', site: 'https://jobs.example.ie/search', keywords: 'typescript', location: null, includeTitle: [], excludeTitle: [], enabled: false }),
+    ]);
+    store.runs.set('s1', [searchRun(), searchRun({ id: 'r0', startedAt: '2026-12-16T09:00:00.000Z' })]);
+    await poller.pollOnce();
+    expect(jt.heartbeats[0]!.searches).toEqual([
+      { id: 's1', site: 'indeed', siteLabel: 'indeed', keywords: 'node.js', location: 'Ireland', includeTitle: ['node'], excludeTitle: ['java'], enabled: true,
+        lastRun: { startedAt: '2026-12-17T09:00:00.000Z', created: 3, described: 3, stopped: 'end', error: null } },
+      { id: 's3', site: 'https://jobs.example.ie/search', siteLabel: 'jobs.example.ie', keywords: 'typescript', location: null, includeTitle: [], excludeTitle: [], enabled: false, lastRun: null },
+    ]);
+
+    clock.now = new Date('2026-12-18T10:00:59.000Z');
+    await poller.pollOnce();
+    expect(jt.heartbeats[1]).not.toHaveProperty('searches');
+    clock.now = new Date('2026-12-18T10:01:00.000Z');
+    await poller.pollOnce();
+    expect(jt.heartbeats[2]!.searches).toHaveLength(2);
+  });
+
+  it('keeps the snapshot due when the poll that carried it failed', async () => {
+    const { jt, poller } = setup([new TrackerError('unavailable', 'Job-Tracker недоступен.')]);
+    await expect(poller.pollOnce()).rejects.toThrow(TrackerError);
+    await poller.pollOnce();
+    expect(jt.heartbeats.map((heartbeat) => 'searches' in heartbeat)).toEqual([true, true]);
+  });
+
+  it('adds an agent search even while a task runs, and sends the new snapshot at once', async () => {
+    const add = command({ kind: 'searchAdd', task: null, payload: { site: 'djinni', keywords: 'node.js', location: 'Remote', includeTitle: ['Node'], excludeTitle: [] } });
+    const { jt, runner, poller, store } = setup([null, add]);
+    runner.setActive({ task: 'cycle', startedAt: new Date('2026-12-18T09:59:00.000Z') });
+    await poller.pollOnce();
+    await expect(poller.pollOnce()).resolves.toBe(true);
+    expect(runner.runs).toHaveLength(0);
+    expect(store.items).toMatchObject([{ source: 'agent', site: 'djinni', keywords: 'node.js', location: 'Remote', includeTitle: ['node'] }]);
+    expect(jt.updates).toEqual([{ id: 'c1', update: { status: 'done', appendOutput: 'Поиск добавлен: djinni — node.js (Remote)' } }]);
+    await poller.pollOnce();
+    expect(jt.heartbeats[2]!.searches).toMatchObject([{ site: 'djinni', siteLabel: 'djinni', lastRun: null }]);
+  });
+
+  it('polls again without a pause after a search command', async () => {
+    const shutdown = new AbortController();
+    const { jt, pauses, poller } = setup([command({ kind: 'searchDelete', task: null, payload: { searchId: 's1' } })], [search()]);
+    const original = jt.client.poll.bind(jt.client);
+    jt.client.poll = async (heartbeat, signal) => {
+      if (jt.heartbeats.length === 1) shutdown.abort();
+      return original(heartbeat, signal);
+    };
+    await poller.poll(shutdown.signal);
+    expect(jt.heartbeats).toHaveLength(2);
+    expect(jt.heartbeats[1]!.searches).toEqual([]);
+    expect(pauses).toEqual([5_000]);
+  });
+
+  it.each([
+    [{ site: 'ftp://jobs.example', keywords: 'node' }, 'Сайт'],
+    [{ site: 'indeed', keywords: '   ' }, 'Укажите ключевые слова поиска.'],
+    [{ site: '', keywords: 'node' }, 'Укажите сайт'],
+    [{ site: 'indeed', keywords: 'node', includeTitle: [1] }, 'Слова в названии — список строк.'],
+  ])('refuses a bad search %j with failed', async (payload, error) => {
+    const { jt, store, poller } = setup([command({ kind: 'searchAdd', task: null, payload })]);
+    await poller.pollOnce();
+    expect(store.items).toHaveLength(0);
+    expect(jt.updates).toHaveLength(1);
+    expect(jt.updates[0]!.update.status).toBe('failed');
+    expect(jt.updates[0]!.update.appendOutput).toContain(error);
+  });
+
+  it('switches an agent search off and on, and deletes it', async () => {
+    const { jt, store, poller } = setup([
+      command({ id: 'c1', kind: 'searchToggle', task: null, payload: { searchId: 's1', enabled: false } }),
+      command({ id: 'c2', kind: 'searchToggle', task: null, payload: { searchId: 's1', enabled: true } }),
+      command({ id: 'c3', kind: 'searchDelete', task: null, payload: { searchId: 's1' } }),
+    ], [search()]);
+    await poller.pollOnce();
+    expect(store.items[0]!.enabled).toBe(false);
+    await poller.pollOnce();
+    expect(store.items[0]!.enabled).toBe(true);
+    await poller.pollOnce();
+    expect(store.items).toHaveLength(0);
+    expect(jt.updates.map((entry) => entry.update)).toEqual([
+      { status: 'done', appendOutput: 'Поиск выключен: indeed — node.js (Ireland)' },
+      { status: 'done', appendOutput: 'Поиск включён: indeed — node.js (Ireland)' },
+      { status: 'done', appendOutput: 'Поиск удалён: indeed — node.js (Ireland)' },
+    ]);
+  });
+
+  it('does not touch a LinkedIn search or a missing one', async () => {
+    const linkedin = search({ id: 's2', source: 'linkedin', site: null });
+    const { jt, store, poller } = setup([
+      command({ id: 'c1', kind: 'searchToggle', task: null, payload: { searchId: 's2', enabled: false } }),
+      command({ id: 'c2', kind: 'searchDelete', task: null, payload: { searchId: 's2' } }),
+      command({ id: 'c3', kind: 'searchDelete', task: null, payload: { searchId: 'gone' } }),
+      command({ id: 'c4', kind: 'searchToggle', task: null, payload: { searchId: 's2' } }),
+    ], [linkedin]);
+    for (let i = 0; i < 4; i++) await poller.pollOnce();
+    expect(store.items).toEqual([linkedin]);
+    expect(jt.updates.map((entry) => entry.update.status)).toEqual(['failed', 'failed', 'failed', 'failed']);
+    expect(jt.updates[0]!.update.appendOutput).toContain('только поиски через агента');
+    expect(jt.updates[2]!.update.appendOutput).toBe('Поиск не найден.');
+    expect(jt.updates[3]!.update.appendOutput).toBe('enabled — да или нет.');
+  });
+
   it('formats the start line from the checked flags', () => {
     expect(startedText('collect', {})).toBe('Запущено: collect');
     expect(startedText('cycle', { limit: 20 })).toBe('Запущено: cycle limit=20');
@@ -246,7 +394,7 @@ describe('Autopilot client against a fake JT server', () => {
       if (request.url === '/api/ai/autopilot/poll') json(response, 200, { command: command({ options: { limit: 20 } }) });
       else json(response, 200, command({ status: 'done' }));
     };
-    const heartbeat = { startup: true, runningTask: null, runningSince: null, detail: null };
+    const heartbeat = { startup: true, runningTask: null, runningSince: null, detail: null, searches: [] };
     await expect(client().poll(heartbeat)).resolves.toMatchObject({ id: 'c1', kind: 'run', task: 'cycle', options: { limit: 20 } });
     await client().update('c/1', { status: 'done', appendOutput: 'готово' });
 
