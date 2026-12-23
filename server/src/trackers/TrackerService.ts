@@ -6,7 +6,7 @@ import type { UserApi } from '../users/UserTypes.js';
 import type { TrackerRepository } from './TrackerRepository.js';
 import { trackerBatchLimit, TrackerError } from './TrackerTypes.js';
 import type {
-  JobTrackerClient, TrackerApi, TrackerApplyApi, TrackerEvaluationInput, TrackerHandoffResult, TrackerRemoveResult, TrackerJobInput, TrackerMarkResult, TrackerProfile, TrackerPushOptions,
+  JobTrackerClient, TrackerApi, TrackerApplyApi, TrackerEvaluationInput, TrackerHandoffCancelResult, TrackerHandoffResult, TrackerRemoveResult, TrackerJobInput, TrackerMarkResult, TrackerProfile, TrackerPushOptions,
   TrackerPushReport, TrackerPushResult, TrackerToApplyJob, TrackerUser, TrackerVerdict,
 } from './TrackerTypes.js';
 
@@ -276,6 +276,12 @@ export class TrackerService implements TrackerApi, TrackerApplyApi {
       agentName: trackerAgentName,
       ...(details.applyUrl ? { applyUrl: details.applyUrl.slice(0, 2_000) } : {}),
     });
+  }
+
+  async cancelHandoff(ownerId: string, trackerJobId: string): Promise<TrackerHandoffCancelResult> {
+    const client = this.requireClient();
+    await this.requireLinked(client, ownerId);
+    return client.cancelHandoff(trackerJobId);
   }
 
   async removeJob(ownerId: string, trackerJobId: string): Promise<TrackerRemoveResult> {

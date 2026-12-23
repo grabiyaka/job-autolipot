@@ -80,6 +80,7 @@ class FakeTracker implements JobTrackerClient {
   async listToApply() { return { items: [], nextCursor: null }; }
   async markApplied() { return { status: 'not_found' as const }; }
   async handOff() { return 'not_found' as const; }
+  async cancelHandoff() { return 'not_found' as const; }
   async removeJob() { return 'not_found' as const; }
 }
 

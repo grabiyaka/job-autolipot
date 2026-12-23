@@ -1,3 +1,5 @@
+import type { LinkedinLoginApi } from '../searches/SearchTypes.js';
+
 /**
  * Ports of the applications domain. Composition backs ApplyAgent with plugins/claude-agent.ts and
  * ApplyBrowser with plugins/browser-lock.ts; tests pass fakes.
@@ -70,6 +72,12 @@ export interface JobPageProbe {
 
 /** No probe (tests, no network): every page goes to the agent. */
 export const noPageProbe: JobPageProbe = { check: async () => 'unknown' };
+
+/** Whether the agent Chromium is signed in to LinkedIn; asked while the service holds the browser. */
+export type LinkedinGate = Pick<LinkedinLoginApi, 'check'>;
+
+/** No check (HTTP, tests without LinkedIn): every LinkedIn job goes to the agent. */
+export const noLinkedinGate: LinkedinGate = { check: async () => ({ status: 'ok', checkedAt: null, detail: '' }) };
 
 /** The shared agent Chromium: one task at a time. `acquire` throws when it is busy. */
 export interface ApplyBrowser {

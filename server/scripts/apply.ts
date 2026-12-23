@@ -1,7 +1,8 @@
 import '../plugins/environment.js';
 import { createApplier } from '../framework/composition/create-applications.js';
+import { defaultBrokerSocket } from '../plugins/browser-broker.js';
 import { agentBackendFromEnv, applySettingsFromEnv, claudeAgentConfigFromEnv, jobTrackerConfigFromEnv } from '../plugins/environment.js';
-import { answerLines, applyCommand, fillLines, pendingLines, submitLines } from './apply-cli.js';
+import { answerLines, applyCommand, fillLines, pendingLines, requeueLines, submitLines } from './apply-cli.js';
 
 const usage = `Подача на вакансии из Job-Tracker To Apply через агента: LinkedIn Easy Apply и формы на сайтах компаний / ATS.
 Агент заполняет форму и останавливается перед отправкой; отправка — только отдельной командой после вашей проверки.
@@ -14,6 +15,10 @@ const usage = `Подача на вакансии из Job-Tracker To Apply че
   npm run apply -- --user me@example.com --reject <applicationId>   отказаться: вакансия skipped («отклонено вручную»)
   npm run apply -- --user me@example.com --manual-applied <applicationId>   подал сам (попытка manual): applied и отметка в Job-Tracker
   npm run apply -- --user me@example.com --answer <questionId> "<ответ>"   ответ в банк; после последнего — вакансия снова queued
+  npm run apply -- --user me@example.com --requeue-login [--dry-run]   вернуть в To Apply вакансии LinkedIn, ушедшие в «подать вручную»
+                                                                    только из-за того, что браузер не был авторизован; --dry-run — показать
+
+Вакансии LinkedIn отдаются агенту, только если в его браузере есть вход в LinkedIn; иначе они остаются в To Apply.
 
 Автоподача (заполнить и сразу отправить, без ✅; агент — Claude на подписке):
   npm run autoapply [-- --limit N] [--job <id>]                    то же, что apply --auto --agent claude
@@ -38,6 +43,7 @@ async function main(): Promise<void> {
   const applier = createApplier(databaseUrl, {
     tracker: jobTrackerConfigFromEnv(), agentConfig: () => claudeAgentConfigFromEnv(process.env, backend),
     apply: fill?.auto ? { ...apply, autoSubmit: true } : apply,
+    browserSocket: process.env.AGENT_BROWSER_SOCKET || defaultBrokerSocket,
   });
   if (fill) console.warn(`агент: ${backend}${fill.auto || apply.autoSubmit ? ', автоотправка без ✅' : ', стоп перед отправкой'}`);
   const stop = new AbortController();
@@ -60,6 +66,9 @@ async function main(): Promise<void> {
         break;
       }
       case 'manualApplied': lines = submitLines(await applications.markManualApplied(owner.id, command.applicationId)); break;
+      case 'requeueLogin':
+        lines = requeueLines(await applications.requeueLoginManual(owner.id, { dryRun: command.dryRun }), command.dryRun);
+        break;
       case 'answer': lines = answerLines(await applications.answerQuestion(owner.id, command.questionId, command.answer, 'manual')); break;
     }
     console.log(lines.join('\n').replaceAll('<email>', owner.email));

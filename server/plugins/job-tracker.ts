@@ -1,7 +1,7 @@
 import { createHttpRequest, HttpError, pause } from './http.js';
 import { TrackerError } from '../src/trackers/TrackerTypes.js';
 import type {
-  AutopilotCommand, AutopilotCommandClient, AutopilotCommandUpdate, AutopilotHeartbeat, JobTrackerClient, TrackerApplicationInput, TrackerHandoffInput, TrackerHandoffResult, TrackerRemoveResult, TrackerEvaluationInput, TrackerMarkResult, TrackerToApplyPage, TrackerJobInput, TrackerJobPage, TrackerProfileContext, TrackerPushResult, TrackerUser,
+  AutopilotCommand, AutopilotCommandClient, AutopilotCommandUpdate, AutopilotHeartbeat, JobTrackerClient, TrackerApplicationInput, TrackerHandoffCancelResult, TrackerHandoffInput, TrackerHandoffResult, TrackerRemoveResult, TrackerEvaluationInput, TrackerMarkResult, TrackerToApplyPage, TrackerJobInput, TrackerJobPage, TrackerProfileContext, TrackerPushResult, TrackerUser,
   TrackerWorklistQuery,
 } from '../src/trackers/TrackerTypes.js';
 
@@ -123,6 +123,17 @@ export function createJobTrackerClient(config: JobTrackerConfig): JobTrackerClie
         const response = await call('POST', `/api/ai/jobs/${encodeURIComponent(trackerJobId)}/handoff`, { body: input });
         await response.body?.cancel();
         return 'handed_off';
+      } catch (error) {
+        if (error instanceof TrackerError && error.status === 404) return 'not_found';
+        throw error;
+      }
+    },
+
+    async cancelHandoff(trackerJobId: string): Promise<TrackerHandoffCancelResult> {
+      try {
+        const response = await call('DELETE', `/api/ai/jobs/${encodeURIComponent(trackerJobId)}/handoff`);
+        await response.body?.cancel();
+        return 'returned';
       } catch (error) {
         if (error instanceof TrackerError && error.status === 404) return 'not_found';
         throw error;

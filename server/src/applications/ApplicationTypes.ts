@@ -96,7 +96,12 @@ export type FillReport = Readonly<{
   manual: ApplicationView[];
   /** APPLY_AUTO_SUBMIT: attempts this run sent itself, with the fields, the screenshots and the Job-Tracker result. */
   submitted: SubmittedView[];
+  /** Left out when no LinkedIn job was held. */
+  heldLinkedin?: HeldLinkedin;
 }>;
+
+/** LinkedIn jobs a run did not give to the agent: not signed in, or the check could not tell. They stay in To Apply. */
+export type HeldLinkedin = Readonly<{ count: number; login: 'signed_out' | 'unknown'; detail: string }>;
 
 /** A form the agent sent without ✅: what it answered (`application.filled`) and the screenshots of the form. */
 export type SubmittedView = Readonly<{
@@ -139,6 +144,19 @@ export type AnswerReport = Readonly<{
   requeued: boolean;
 }>;
 
+/**
+ * `matched` — would be returned (dry run); `returned` — back in To Apply and queued; `not_in_tracker` — JT answered 404,
+ * the job stays manual; `failed` — JT or the job refused, nothing lost: run it again.
+ */
+export type LoginRequeueOutcome = 'matched' | 'returned' | 'not_in_tracker' | 'failed';
+export type LoginRequeueLine = Readonly<{
+  jobId: string; title: string; company: string; outcome: LoginRequeueOutcome;
+  /** Why the job went to manual, as the agent wrote it. */
+  note: string;
+  /** What went wrong, for `not_in_tracker` and `failed`. */
+  message: string | null;
+}>;
+
 /** `manual`: attempts whose job is still waiting for the owner to apply by hand (link in `applyUrl`). */
 export type PendingView = Readonly<{ ready: ApplicationView[]; questions: QuestionView[]; manual: ApplicationView[] }>;
 
@@ -161,6 +179,11 @@ export interface ApplicationApi {
   markManualApplied(ownerId: string, applicationId: string): Promise<SubmitReport>;
   /** ❌ (from ready, needs_input or manual): the attempt and the job become skipped, «отклонено вручную». */
   reject(ownerId: string, applicationId: string): Promise<ApplicationView>;
+  /**
+   * Jobs that went to `manual` only because the agent Chromium was not signed in to LinkedIn: Job-Tracker takes
+   * them back to To Apply and they are queued here. `dryRun` only lists them.
+   */
+  requeueLoginManual(ownerId: string, options?: Readonly<{ dryRun?: boolean }>): Promise<LoginRequeueLine[]>;
   /** Saves the answer to the bank; once all questions of the attempt are answered, the job is queued again. */
   answerQuestion(ownerId: string, questionId: string, answer: string, origin: 'manual' | 'telegram'): Promise<AnswerReport>;
   /** Attempts waiting for ✅, open questions and attempts to apply to by hand. */
