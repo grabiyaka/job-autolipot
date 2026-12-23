@@ -1,7 +1,7 @@
 import { createHttpRequest, HttpError, pause } from './http.js';
 import { TrackerError } from '../src/trackers/TrackerTypes.js';
 import type {
-  JobTrackerClient, TrackerApplicationInput, TrackerHandoffInput, TrackerHandoffResult, TrackerRemoveResult, TrackerEvaluationInput, TrackerMarkResult, TrackerToApplyPage, TrackerJobInput, TrackerJobPage, TrackerProfileContext, TrackerPushResult, TrackerUser,
+  AutopilotCommand, AutopilotCommandClient, AutopilotCommandUpdate, AutopilotHeartbeat, JobTrackerClient, TrackerApplicationInput, TrackerHandoffInput, TrackerHandoffResult, TrackerRemoveResult, TrackerEvaluationInput, TrackerMarkResult, TrackerToApplyPage, TrackerJobInput, TrackerJobPage, TrackerProfileContext, TrackerPushResult, TrackerUser,
   TrackerWorklistQuery,
 } from '../src/trackers/TrackerTypes.js';
 
@@ -40,23 +40,29 @@ function pushResult(item: BatchItem): TrackerPushResult {
   }
 }
 
-/** Thin client for JT's AI API (docs/AI_API.md in Job-Tracker). No retries: an evaluation must not be appended twice. */
-export function createJobTrackerClient(config: JobTrackerConfig): JobTrackerClient {
+type TrackerCall = (method: string, path: string, init?: { headers?: Record<string, string>; body?: unknown; signal?: AbortSignal }) => Promise<Response>;
+
+/** One request to JT's AI API with the bearer token; failures become TrackerError without the token. */
+function trackerCall(config: JobTrackerConfig): TrackerCall {
   const request = createHttpRequest({ userAgent: 'job-autopilot/0.1', timeoutMs: config.timeoutMs, retries: 0, pause });
   const base = config.baseUrl.replace(/\/+$/, '');
-
-  async function call(method: string, path: string, init: { headers?: Record<string, string>; body?: unknown } = {}): Promise<Response> {
+  return async (method, path, init = {}) => {
     const headers: Record<string, string> = { authorization: `Bearer ${config.token}`, accept: 'application/json', ...init.headers };
     if (init.body !== undefined) headers['content-type'] = 'application/json';
     try {
       return await request(`${base}${path}`, {
-        method, headers, ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+        method, headers, ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }), ...(init.signal ? { signal: init.signal } : {}),
       });
     } catch (error) {
       if (error instanceof HttpError && error.status === 304) throw error;
       throw trackerError(error, `${method} ${path.split('?')[0]}`);
     }
-  }
+  };
+}
+
+/** Thin client for JT's AI API (docs/AI_API.md in Job-Tracker). No retries: an evaluation must not be appended twice. */
+export function createJobTrackerClient(config: JobTrackerConfig): JobTrackerClient {
+  const call = trackerCall(config);
 
   return {
     async whoami() {
@@ -145,6 +151,23 @@ export function createJobTrackerClient(config: JobTrackerConfig): JobTrackerClie
       }
       const body = await response.json() as { created?: boolean; applicationId?: string };
       return { status: body.created ? 'created' : 'already_applied', applicationId: String(body.applicationId ?? '') };
+    },
+  };
+}
+
+/** The autopilot commands of JT's AI API (scope `ai:autopilot`): heartbeat with the next command, and its updates. */
+export function createAutopilotCommandClient(config: JobTrackerConfig): AutopilotCommandClient {
+  const call = trackerCall(config);
+  return {
+    async poll(heartbeat: AutopilotHeartbeat, signal?: AbortSignal): Promise<AutopilotCommand | null> {
+      const response = await call('POST', '/api/ai/autopilot/poll', { body: heartbeat, ...(signal ? { signal } : {}) });
+      const body = await response.json() as { command?: AutopilotCommand | null };
+      return body.command ?? null;
+    },
+
+    async update(commandId: string, update: AutopilotCommandUpdate): Promise<void> {
+      const response = await call('PATCH', `/api/ai/autopilot/commands/${encodeURIComponent(commandId)}`, { body: update });
+      await response.body?.cancel();
     },
   };
 }

@@ -13,6 +13,7 @@ LinkedIn через залогиненный agent Chromium (брокер, то�
 кандидата из [Job-Tracker](docs/trackers.md) и отправляет отобранные в его список To Apply — домены
 `scoring` и `trackers`. `npm run cycle` делает всё это одной командой. Домен [`jobs`](docs/jobs.md) хранит вакансии и их статусы.
 Telegram-бот `npm run bot` запускает задачи, ведёт расписание и сохранённые поиски — [docs/telegram.md](docs/telegram.md).
+Тот же бот берёт задачи со страницы автопилота в Job-Tracker (опрос AI API, scope `ai:autopilot`) — [docs/job-tracker-remote.md](docs/job-tracker-remote.md).
 Подача (`npm run apply`, `/run apply`, [docs/applications.md](docs/applications.md)): агент заполняет LinkedIn Easy Apply
 или форму на сайте компании / ATS (Greenhouse, Lever…) и ждёт ✅; Workday и сайты с аккаунтом — вручную по ссылке.
 Easy Apply проверен вживую в режиме заполнения, внешние формы — ⏳ пилот, реальных отправок ещё не было.

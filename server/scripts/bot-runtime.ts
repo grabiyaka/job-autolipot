@@ -109,6 +109,11 @@ export class TaskRunner {
     return current ? `занято: ${current.task}, запущено ${minutesAgo(current.startedAt, this.now())} мин назад` : null;
   }
 
+  /** The running task (or exclusive action) and when it started, for the Job-Tracker heartbeat; null when idle. */
+  get active(): Readonly<{ task: string; startedAt: Date }> | null {
+    return this.current ? { task: this.current.task, startedAt: this.current.startedAt } : null;
+  }
+
   /** For /status: the running task with its stage and last step (plain text), or null when idle. */
   progressText(): string | null {
     return this.current ? progressText(this.current.progress, this.now()) : null;
@@ -341,6 +346,14 @@ export function reportText(outcome: TaskOutcome, queued: readonly Parameters<typ
   const body = outcome.lines.map(escapeHtml).join('\n');
   const top = outcome.queued > 0 && queued.length ? `\n\n${queuedText(queued, `Новых в queued: ${outcome.queued}. Лучшие отобранные`)}` : '';
   return `${head}\n${body}${top}`;
+}
+
+/** The report as plain text (Job-Tracker shows no HTML): the same head and lines, the count of new queued jobs. */
+export function reportPlainText(outcome: TaskOutcome): string {
+  const trigger = outcome.trigger === 'manual' ? 'вручную' : 'по расписанию';
+  const head = `${outcomeMarks[outcome.status]} ${outcome.task} ${trigger}${outcome.status === 'busy' ? '' : `, ${outcome.minutes} мин`}`;
+  const queued = outcome.queued > 0 ? [`Новых в queued: ${outcome.queued}.`] : [];
+  return [head, ...outcome.lines, ...queued].join('\n');
 }
 
 // ── Schedule timer ──
@@ -640,13 +653,24 @@ export class TelegramBot {
 
   /** Starts a task without waiting for it, so polling (and /stop) goes on; the report comes at the end. */
   private background(task: PipelineTask, trigger: TaskTrigger, options: TaskOptions, scheduleId: string | null): void {
-    const job = (async () => {
-      const outcome = await this.runner.run(task, trigger, options, scheduleId);
+    const job = this.runReported(task, trigger, options, scheduleId)
+      .then(() => undefined, (error: unknown) => this.runtime.out.warn(`${task}: ${error instanceof Error ? error.message : error}`));
+    this.track(job);
+  }
+
+  /**
+   * Runs a task on this bot's runner and sends its report (and the ✅ / question messages of apply) to Telegram
+   * as after /run. A failed message only warns: the outcome is still returned (the Job-Tracker poller sends it on).
+   */
+  async runReported(task: PipelineTask, trigger: TaskTrigger, options: TaskOptions, scheduleId: string | null = null): Promise<TaskOutcome> {
+    const outcome = await this.runner.run(task, trigger, options, scheduleId);
+    try {
       if (shouldReport(outcome, this.settings.reportPolicy)) await this.say(await this.report(outcome));
       if (outcome.apply) await this.sendApply(outcome.apply);
-    })().catch((error: unknown) => this.runtime.out.warn(`${task}: ${error instanceof Error ? error.message : error}`));
-    const tracked = job.finally(() => { this.tasks.delete(tracked); });
-    this.tasks.add(tracked);
+    } catch (error) {
+      this.runtime.out.warn(`${task}: отчёт в Telegram не отправлен: ${error instanceof Error ? error.message : error}`);
+    }
+    return outcome;
   }
 
   // ── Applying ──

@@ -6,10 +6,12 @@ import {
   remoteBrowserSettingsFromEnv,
 } from '../plugins/environment.js';
 import { pause } from '../plugins/http.js';
+import { createAutopilotCommandClient } from '../plugins/job-tracker.js';
 import { createTelegramClient } from '../plugins/telegram.js';
 import { DEFAULT_SCHEDULE_TIMEZONE } from '../src/schedules/ScheduleService.js';
 import { realTimer, TelegramBot } from './bot-runtime.js';
 import type { ScheduledReportPolicy } from './bot-runtime.js';
+import { TrackerCommandPoller } from './bot-remote.js';
 import { consoleOutput } from './pipeline-tasks.js';
 
 /**
@@ -37,11 +39,12 @@ function settingsFromEnv() {
 
 async function main(): Promise<void> {
   const settings = settingsFromEnv();
+  const tracker = jobTrackerConfigFromEnv();
   const app = createBot({
     databaseUrl: settings.databaseUrl,
     browserSocket: process.env.AGENT_BROWSER_SOCKET || defaultBrokerSocket,
     ollama: ollamaConfigFromEnv(),
-    tracker: jobTrackerConfigFromEnv(),
+    tracker,
     timezone: settings.timezone,
     log: { info: consoleOutput.line, warn: consoleOutput.warn },
     agentConfig: () => claudeAgentConfigFromEnv(),
@@ -60,6 +63,17 @@ async function main(): Promise<void> {
       chatId: settings.chatId, timezone: settings.timezone, reportPolicy: settings.reportPolicy,
     }, { now: () => new Date(), timer: realTimer, out: consoleOutput });
 
+    // Commands from the Job-Tracker page run on the same runner: one task at a time, /stop from either side.
+    const remote = tracker
+      ? new TrackerCommandPoller(createAutopilotCommandClient(tracker), {
+        run: (task, options) => bot.runReported(task, 'manual', options),
+        stop: () => bot.runner.stop(),
+        active: () => bot.runner.active,
+        progressText: () => bot.runner.progressText(),
+      }, { owner, service: app.searches }, { out: consoleOutput, pause, now: () => new Date() })
+      : null;
+    if (!remote) consoleOutput.warn('Job-Tracker не настроен (JOB_TRACKER_URL, JOB_TRACKER_TOKEN): команды со страницы Job-Tracker выключены.');
+
     const stop = (signal: string) => {
       if (shutdown.signal.aborted) return;
       consoleOutput.warn(`${signal}: останавливаю бота, текущая задача дописывает шаг…`);
@@ -74,8 +88,9 @@ async function main(): Promise<void> {
     await bot.scheduler.refresh();
     const next = bot.scheduler.nextAt;
     console.log(`Бот запущен для ${owner.email}; чат ${settings.chatId}; ближайший запуск по расписанию: ${next ? next.toISOString() : 'нет'}.`);
-    await bot.poll(shutdown.signal, pause);
-    await bot.settled();
+    await Promise.all([bot.poll(shutdown.signal, pause), remote?.poll(shutdown.signal)]);
+    // The runs end (stopped above) and their outcomes still go to Telegram and Job-Tracker.
+    await Promise.all([bot.settled(), remote?.settled()]);
   } finally {
     await app.close();
   }
