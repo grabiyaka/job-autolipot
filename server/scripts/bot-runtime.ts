@@ -6,10 +6,10 @@ import type { TelegramClient, TelegramUpdate } from '../plugins/telegram.js';
 import { ApplicationError } from '../framework/core/errors.js';
 import type { Actor } from '../framework/core/actor.js';
 import type { AnswerApi, Answer } from '../src/answers/AnswerTypes.js';
-import type { ApplicationApi, ApplicationView, QuestionView, SubmittedView } from '../src/applications/ApplicationTypes.js';
+import type { ApplicationApi, ApplicationView, FillReport, QuestionView, RefillJob, SubmittedView } from '../src/applications/ApplicationTypes.js';
 import type { JobService } from '../src/jobs/JobService.js';
-import { DEFAULT_TASK_MINUTES, taskOptions } from '../src/schedules/ScheduleService.js';
-import type { PipelineTask, Schedule, ScheduleService, TaskOptions, TaskRunStatus, TaskTrigger } from '../src/schedules/ScheduleService.js';
+import { DEFAULT_TASK_MINUTES, EARLY_WAKE_MS, taskOptions } from '../src/schedules/ScheduleService.js';
+import type { MissedRun, PipelineTask, Schedule, ScheduleService, TaskOptions, TaskRunStatus, TaskTrigger } from '../src/schedules/ScheduleService.js';
 import type { ScoringLine } from '../src/scoring/ScoringService.js';
 import { agentSourceId } from '../src/searches/AgentSites.js';
 import type { SearchService } from '../src/searches/SearchService.js';
@@ -19,6 +19,8 @@ import {
   searchLine, statusText,
 } from './bot-commands.js';
 import type { ApplicationAction, BotCommand, TaskProgress } from './bot-commands.js';
+import { WaitingQueue, waitingLabel } from './bot-queue.js';
+import type { RefillItem, WaitingItem } from './bot-queue.js';
 import { cycleSummaryLines, huntSummaryLines, queuedCount, scoringProblems, scoringSummaryLines, searchReportLines } from './pipeline-cli.js';
 import type { CycleScore, CycleStage, StopWording } from './pipeline-cli.js';
 import { collectJobs, runCycle, runHunt, scoreOwners } from './pipeline-tasks.js';
@@ -55,11 +57,12 @@ export type BotServices = Readonly<{
   searches: Pick<SearchService, 'list' | 'create' | 'update' | 'remove'>;
   answers: Readonly<{ list(actor: Actor): Promise<Answer[]> }> & Pick<AnswerApi, 'upsert'>;
   schedules: Pick<ScheduleService,
-    'list' | 'put' | 'setEnabled' | 'setEnabledById' | 'remove' | 'find' | 'nextRun' | 'startRun' | 'finishRun' | 'recordBusy' | 'recentRuns'>;
+    'list' | 'put' | 'setEnabled' | 'setEnabledById' | 'remove' | 'find' | 'nextRun' | 'missedRun' | 'startRun' | 'finishRun' | 'recordBusy' | 'recentRuns'>;
   pipeline: PipelinePorts;
   /** Applying: fill runs as the `apply` task, ✅ / ❌ buttons and replies to the agent's questions. */
   applications: Pick<ApplicationApi,
-    'fillNext' | 'submit' | 'markManualApplied' | 'reject' | 'answerQuestion' | 'pending' | 'setQuestionMessage' | 'findQuestionByMessage'>;
+    'fillNext' | 'submit' | 'markManualApplied' | 'reject' | 'answerQuestion' | 'pending' | 'setQuestionMessage' | 'findQuestionByMessage'
+    | 'awaitingRefill' | 'dropRefill' | 'restoreRefill'>;
   /** The agent's Chromium from the phone for a `manual` job (REMOTE_BROWSER_PUBLIC_URL); null — not set up. */
   remoteBrowser?: RemoteBrowserPort | null;
 }>;
@@ -95,6 +98,8 @@ const scoredName = (line: ScoringLine): string =>
 
 export class TaskRunner {
   private current: Current | null = null;
+  /** Called each time the runner gets free: the waiting queue starts its next item. */
+  onIdle: () => void = () => {};
 
   constructor(
     private readonly owner: BotOwner,
@@ -200,6 +205,7 @@ export class TaskRunner {
         this.out.warn(`не удалось записать итог запуска: ${error instanceof Error ? error.message : error}`);
       }
     }
+    this.onIdle();
     return { ...outcome, task, trigger, minutes: minutesAgo(startedAt, this.now()) };
   }
 
@@ -214,6 +220,7 @@ export class TaskRunner {
       return { result: await action(controller.signal) };
     } finally {
       this.current = null;
+      this.onIdle();
     }
   }
 
@@ -224,7 +231,7 @@ export class TaskRunner {
   hold(label: string): Readonly<{ signal: AbortSignal; release(): void }> | null {
     if (this.current) return null;
     const current = this.start(label, 'manual');
-    return { signal: current.controller.signal, release: () => { if (this.current === current) this.current = null; } };
+    return { signal: current.controller.signal, release: () => { if (this.current === current) { this.current = null; this.onIdle(); } } };
   }
 
   /** Whether a task is running now. */
@@ -372,11 +379,13 @@ export type SchedulerDeps = Readonly<{
   list(): Promise<Schedule[]>;
   find(id: string): Promise<Schedule | null>;
   nextRun(schedule: Schedule, after: Date): Date | null;
-  fire(schedule: Schedule): void;
+  /** The latest planned time that passed without a run, and whether it is too old to be caught up. */
+  missed(schedule: Schedule, now: Date): MissedRun | null;
+  fire(schedule: Schedule, plannedAt: Date): void;
   now(): Date;
   timer: Timer;
   warn(message: string): void;
-  /** A run whose time passed longer ago than this (the machine slept) is skipped, not caught up. */
+  /** A timer later than this means the machine slept: the missed-run check decides instead of the plan. */
   graceMs?: number;
   /** The timer never waits longer than this, so a changed clock is noticed. */
   maxDelayMs?: number;
@@ -384,12 +393,17 @@ export type SchedulerDeps = Readonly<{
 
 /**
  * One setTimeout for the nearest run of all enabled schedules. Planned again at start, after every
- * change and after every run; missed runs (the bot was off) are not caught up.
+ * change and after every run. Runs missed while the bot was off or the machine slept are caught up by
+ * `catchUp`: once per schedule, for its latest planned time. No planned time fires twice.
  */
 export class Scheduler {
   private handle: unknown = null;
   private plan: { at: Date; ids: string[] } | null = null;
   private stopped = false;
+  /** The latest refresh wins: changes from Telegram, Job-Tracker and the timer itself may overlap. */
+  private refreshes = 0;
+  /** The planned time each schedule fired for last. */
+  private readonly fired = new Map<string, number>();
 
   constructor(private readonly deps: SchedulerDeps) {}
 
@@ -402,10 +416,13 @@ export class Scheduler {
     if (this.handle !== null) { this.deps.timer.clear(this.handle); this.handle = null; }
     this.plan = null;
     if (this.stopped) return;
+    const refresh = ++this.refreshes;
+    const schedules = await this.deps.list();
+    if (this.stopped || refresh !== this.refreshes) return;
     const now = this.deps.now();
     const from = after && after > now ? after : now;
     let plan: { at: Date; ids: string[] } | null = null;
-    for (const schedule of await this.deps.list()) {
+    for (const schedule of schedules) {
       const next = this.deps.nextRun(schedule, from);
       if (!next) continue;
       if (!plan || next < plan.at) plan = { at: next, ids: [schedule.id] };
@@ -422,19 +439,42 @@ export class Scheduler {
     const plan = this.plan;
     const now = this.deps.now();
     // Node may wake a moment early; a wake-up long before the plan is the maxDelay re-check.
-    if (!plan || now.getTime() < plan.at.getTime() - 1000) { await this.refresh(); return; }
+    if (!plan || now.getTime() < plan.at.getTime() - EARLY_WAKE_MS) { await this.refresh(); return; }
     const late = now.getTime() - plan.at.getTime();
     if (late > (this.deps.graceMs ?? 5 * 60_000)) {
-      this.deps.warn(`пропущен запуск по расписанию ${plan.at.toISOString()} (опоздание ${Math.round(late / 60_000)} мин)`);
+      await this.catchUp();
     } else {
       for (const id of plan.ids) {
         // The schedule may have been changed or switched off since it was planned.
         const schedule = await this.deps.find(id);
         const before = new Date(plan.at.getTime() - 1);
-        if (schedule && this.deps.nextRun(schedule, before)?.getTime() === plan.at.getTime()) this.deps.fire(schedule);
+        if (schedule && this.deps.nextRun(schedule, before)?.getTime() === plan.at.getTime()) this.fire(schedule, plan.at);
       }
     }
     await this.refresh(plan.at);
+  }
+
+  /** Startup and waking from sleep: fires the latest missed time of each schedule unless it is too old. */
+  async catchUp(): Promise<void> {
+    for (const schedule of await this.deps.list()) {
+      if (this.stopped) return;
+      const now = this.deps.now();
+      const missed = this.deps.missed(schedule, now);
+      if (!missed) continue;
+      const late = `${missed.at.toISOString()} (опоздание ${Math.round((now.getTime() - missed.at.getTime()) / 60_000)} мин)`;
+      if (missed.skip) {
+        this.deps.warn(`пропущен запуск по расписанию: ${schedule.task} ${late}`);
+      } else if (this.fire(schedule, missed.at)) {
+        this.deps.warn(`догоняю пропущенный запуск по расписанию: ${schedule.task} ${late}`);
+      }
+    }
+  }
+
+  private fire(schedule: Schedule, plannedAt: Date): boolean {
+    if (this.stopped || this.fired.get(schedule.id) === plannedAt.getTime()) return false;
+    this.fired.set(schedule.id, plannedAt.getTime());
+    this.deps.fire(schedule, plannedAt);
+    return true;
   }
 
   stop(): void {
@@ -473,6 +513,8 @@ type OpenBrowser = {
 export class TelegramBot {
   readonly runner: TaskRunner;
   readonly scheduler: Scheduler;
+  /** Refills after answers and scheduled runs that wait for the runner (docs/telegram.md). */
+  readonly queue: WaitingQueue;
   private offset = 0;
   private tasks = new Set<Promise<void>>();
   private browser: OpenBrowser | null = null;
@@ -489,11 +531,93 @@ export class TelegramBot {
       list: async () => (await services.schedules.list(owner)).filter((schedule) => schedule.enabled),
       find: (id) => services.schedules.find(owner, id),
       nextRun: (schedule, after) => services.schedules.nextRun(schedule, after),
-      fire: (schedule) => this.background(schedule.task, 'schedule', schedule.options, schedule.id),
+      missed: (schedule, now) => services.schedules.missedRun(schedule, now),
+      fire: (schedule, plannedAt) => this.queue.add({ kind: 'schedule', scheduleId: schedule.id, task: schedule.task, options: schedule.options, plannedAt }),
       now: runtime.now,
       timer: runtime.timer,
       warn: runtime.out.warn,
     });
+    this.queue = new WaitingQueue({
+      free: () => !this.runner.running,
+      probeBrowser: () => services.pipeline.lockBrowser('queue').release(),
+      current: (item) => this.currentItem(item),
+      start: (item) => this.startWaiting(item),
+      track: (work) => this.track(work),
+      now: runtime.now,
+      timer: runtime.timer,
+      out: runtime.out,
+    });
+    this.runner.onIdle = () => this.queue.next();
+  }
+
+  // ── Waiting queue ──
+
+  /** After a start: refills the last process did not get to, then the schedule and the runs it missed. */
+  async resume(): Promise<void> {
+    const refills = await this.services.applications.awaitingRefill(this.owner.id);
+    if (refills.length) this.runtime.out.line(`Формы с готовыми ответами, не заполненные до перезапуска: ${refills.length} — заполняю по очереди.`);
+    for (const job of refills) this.refill(job);
+    await this.scheduler.refresh();
+    await this.scheduler.catchUp();
+  }
+
+  /** Shutdown: nothing new starts, the running task finishes its step. What waits is found again by `resume`. */
+  shutdown(): void {
+    this.queue.close();
+    this.scheduler.stop();
+    this.runner.stop();
+  }
+
+  /**
+   * /stop from Telegram or the Job-Tracker page: aborts the running task and takes everything waiting off the
+   * queue, so nothing starts right after it. Dropped jobs stay queued for the next apply run; neither they nor
+   * the dropped scheduled runs come back after a restart.
+   */
+  async stop(): Promise<Readonly<{ task: string | null; dropped: readonly string[] }>> {
+    const dropped = this.queue.clear();
+    const task = this.runner.stop();
+    for (const item of dropped) {
+      try {
+        if (item.kind === 'refill') await this.services.applications.dropRefill(this.owner.id, item.jobId);
+        else await this.services.schedules.recordBusy(this.owner, item.task, 'schedule', item.scheduleId, 'снято с очереди по /stop');
+      } catch (error) {
+        this.runtime.out.warn(`/stop: ${waitingLabel(item)}: ${error instanceof Error ? error.message : error}`);
+      }
+    }
+    return { task, dropped: dropped.map(waitingLabel) };
+  }
+
+  /** Puts the job's refill in the queue; it starts at once when nothing is in the way. */
+  refill({ jobId, jobTitle, company }: RefillJob): void {
+    this.queue.add({ kind: 'refill', jobId, jobTitle, company });
+  }
+
+  /** Why a refill would not start right now («занято: …»), or null. */
+  refillWait(): string | null {
+    if (this.queue.refillsPausedUntil) return 'дневной лимит затрат исчерпан, продолжу после 00:00 UTC';
+    const busy = this.runner.busyText();
+    if (busy) return busy;
+    try {
+      this.services.pipeline.lockBrowser('queue').release();
+      return null;
+    } catch (error) {
+      return error instanceof BrowserBusyError ? error.message : null;
+    }
+  }
+
+  private async currentItem(item: WaitingItem): Promise<WaitingItem | null> {
+    if (item.kind === 'refill') {
+      return (await this.services.applications.awaitingRefill(this.owner.id)).some((job) => job.jobId === item.jobId) ? item : null;
+    }
+    const { schedules } = this.services;
+    const schedule = await schedules.find(this.owner, item.scheduleId);
+    const planned = schedule && schedules.nextRun(schedule, new Date(item.plannedAt.getTime() - 1))?.getTime() === item.plannedAt.getTime();
+    return planned ? { ...item, options: schedule.options } : null;
+  }
+
+  private startWaiting(item: WaitingItem): void {
+    if (item.kind === 'refill') this.fillAgain(item, 'после ответа', false, item);
+    else this.background(item.task, 'schedule', item.options, item.scheduleId);
   }
 
   /** Waits for the tasks started from commands and schedules (tests and shutdown). */
@@ -561,10 +685,12 @@ export class TelegramBot {
       case 'invalid': return this.say(escapeHtml(command.message));
       case 'status': {
         const summary = await jobs.summary(this.owner);
+        const waiting = this.queue.waiting.map(waitingLabel);
+        const queue = waiting.length ? `\n\n<b>В очереди</b>: ${escapeHtml(waiting.join('; '))}` : '';
         return this.say(statusText({
           ...summary, current: this.runner.progressText(), runs: await schedules.recentRuns(this.owner, 5),
           schedules: await schedules.list(this.owner), timezone: this.settings.timezone,
-        }));
+        }) + queue);
       }
       case 'run': {
         const options = taskOptions(command.task, command.options);
@@ -577,12 +703,16 @@ export class TelegramBot {
         return this.say(`Запускаю <b>${command.task}</b>. Остановить: /stop`);
       }
       case 'stop': {
-        if (this.browser) {
-          await this.closeBrowser('stop');
+        const browser = this.browser;
+        const { task, dropped } = await this.stop();
+        const queue = dropped.length ? `Снято с очереди: ${escapeHtml(dropped.join('; '))}.` : '';
+        if (browser) {
+          await this.closeBrowser('stop', browser);
+          if (queue) await this.say(queue);
           return;
         }
-        const task = this.runner.stop();
-        return this.say(task ? `Останавливаю <b>${task}</b>: дописываю текущую страницу или вакансию…` : 'Сейчас ничего не выполняется.');
+        const stopped = task ? `Останавливаю <b>${escapeHtml(task)}</b>: дописываю текущую страницу или вакансию…` : 'Сейчас ничего не выполняется.';
+        return this.say(queue ? `${stopped}\n${queue}` : stopped);
       }
       case 'schedules': {
         const message = schedulesMessage(await schedules.list(this.owner));
@@ -763,44 +893,64 @@ export class TelegramBot {
     const question = await applications.findQuestionByMessage(this.owner.id, String(messageId));
     if (!question || question.status !== 'open') return false;
     const report = await applications.answerQuestion(this.owner.id, question.id, text, 'telegram');
-    const busy = report.requeued ? this.runner.busyText() : null;
+    const wait = report.requeued ? this.refillWait() : null;
+    // Queued before the reply: a failed message does not lose the refill.
+    if (report.requeued) this.refill(question);
     const tail = !report.requeued
       ? `Осталось вопросов по этой вакансии: ${report.remaining}.`
-      : busy
-        ? `Все вопросы по вакансии закрыты: она снова в очереди (${busy}), следующий /run apply заполнит форму заново.`
+      : wait
+        ? `Все вопросы по вакансии закрыты: она в очереди (${escapeHtml(wait)}), заполню форму заново сам, как только освобожусь.`
         : 'Все вопросы по вакансии закрыты: заполняю форму заново по черновику и вашему ответу, итог придёт сообщением.';
     await this.say(`Записано в банк ответов:\n• ${escapeHtml(question.text)}\n  → ${escapeHtml(report.question.answer ?? text)}\n${tail}`);
-    if (report.requeued && !busy) this.refill(question);
     return true;
   }
 
   /**
-   * The last question of a job is answered: its form is filled again at once (with APPLY_AUTO_SUBMIT — and sent),
-   * in the background under the "one task at a time" rule. Busy by then — the job stays queued for /run apply.
+   * A refill from the waiting queue. The daily budget or a busy browser puts it back to wait (null for the latter),
+   * before the runner gets free, so the next refill does not run into the same limit.
    */
-  private refill(question: QuestionView): void {
-    this.fillAgain(question, 'после ответа', false);
+  private async fillWaiting(item: RefillItem, signal: AbortSignal): Promise<FillReport | null> {
+    const { applications } = this.services;
+    try {
+      const report = await applications.fillNext(this.owner.id, { jobId: item.jobId, signal });
+      if (report.stopped === 'budget' && !report.lines.length && !signal.aborted) this.queue.postponeRefills(item);
+      return report;
+    } catch (error) {
+      if (error instanceof BrowserBusyError && !signal.aborted && this.queue.retry(item)) return null;
+      throw error;
+    } finally {
+      // Cut short by the shutdown: the next start of the bot fills it.
+      if (this.queue.stopping) await applications.restoreRefill(this.owner.id, item.jobId);
+      // Stopped by the owner, maybe before the form was opened: it does not start by itself again.
+      else if (signal.aborted) await applications.dropRefill(this.owner.id, item.jobId);
+    }
   }
 
   /**
    * One job filled again in the background (`apply --job`), under the "one task at a time" rule; the report and
-   * the ✅ / question messages follow as after /run apply. `accountReady` — the owner has just signed in on its site.
+   * the ✅ / question messages follow as after /run apply. `accountReady` — the owner has just signed in on its site;
+   * `waiting` — the queue's item when it is a refill after the owner's answers.
    */
-  private fillAgain(job: Pick<QuestionView, 'jobId' | 'jobTitle' | 'company'>, why: string, accountReady: boolean): void {
+  private fillAgain(job: RefillJob, why: string, accountReady: boolean, waiting: RefillItem | null = null): void {
     const { applications } = this.services;
     const label = `apply: ${job.jobTitle} — ${job.company} (${why})`;
     const run = (async () => {
       try {
-        const run = await this.runner.exclusive(label, (signal) => applications.fillNext(this.owner.id, {
-          jobId: job.jobId, signal, ...(accountReady ? { accountReady } : {}),
-        }));
+        const run = await this.runner.exclusive(label, (signal) => (waiting
+          ? this.fillWaiting(waiting, signal)
+          : applications.fillNext(this.owner.id, { jobId: job.jobId, signal, ...(accountReady ? { accountReady } : {}) })));
         if (!run) {
           await this.say(accountReady
             ? 'Бот занят другой задачей: нажмите «✅ Аккаунт готов» ещё раз позже (/pending).'
             : 'Бот занят другой задачей: вакансия в очереди, её заполнит следующий /run apply.');
           return;
         }
-        await this.say(`<b>apply</b> ${escapeHtml(why)}\n${applyReportLines(run.result).map(escapeHtml).join('\n')}`);
+        if (!run.result) return;
+        const lines = applyReportLines(run.result);
+        if (waiting && this.queue.refillsPausedUntil && run.result.stopped === 'budget') {
+          lines.push(`${job.jobTitle} — ${job.company}: форма ждёт, заполню после 00:00 UTC, когда лимит обновится.`);
+        }
+        await this.say(`<b>apply</b> ${escapeHtml(why)}\n${lines.map(escapeHtml).join('\n')}`);
         await this.sendApply({ ready: run.result.ready, questions: run.result.questions, manual: run.result.manual, submitted: run.result.submitted });
       } catch (error) {
         const known = error instanceof ApplicationError || error instanceof BrowserBusyError;
@@ -901,6 +1051,12 @@ export class TelegramBot {
 
   /** «✅ Аккаунт готов»: the browser closes, and the agent fills this job again, now signed in. */
   private async accountReady(callbackId: string, applicationId: string): Promise<void> {
+    // The slot the browser frees is for this job, not for what waits in the queue.
+    const resume = this.queue.pause();
+    try { await this.fillSignedIn(callbackId, applicationId); } finally { resume(); }
+  }
+
+  private async fillSignedIn(callbackId: string, applicationId: string): Promise<void> {
     if (this.browser && this.browser.applicationId !== applicationId) {
       await this.telegram.answerCallbackQuery(callbackId, `Открыт браузер другой вакансии: ${this.browser.label}. Сначала «✖️ Закрыть».`.slice(0, 190));
       return;

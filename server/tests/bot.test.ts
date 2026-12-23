@@ -373,6 +373,9 @@ describe('Telegram bot on fake Telegram and fake pipeline', () => {
       pending: (ownerId) => real.pending(ownerId),
       setQuestionMessage: (...args) => real.setQuestionMessage(...args),
       findQuestionByMessage: (...args) => real.findQuestionByMessage(...args),
+      awaitingRefill: (ownerId) => real.awaitingRefill(ownerId),
+      dropRefill: (...args) => real.dropRefill(...args),
+      restoreRefill: (...args) => real.restoreRefill(...args),
     };
     const services: BotServices = {
       jobs: {
@@ -931,7 +934,7 @@ describe('Telegram bot on fake Telegram and fake pipeline', () => {
     expect(telegram.texts()[5]).toMatch(/\/help/);
   });
 
-  it('runs a schedule on time, stays quiet when nothing changed, and does not catch up missed runs', async () => {
+  it('runs a schedule on time, stays quiet when nothing changed, and skips a run missed more than 6 hours ago', async () => {
     await say('/schedule collect 0 11 * * *');
     await say('/on collect');
     telegram.sent.length = 0;
@@ -949,14 +952,15 @@ describe('Telegram bot on fake Telegram and fake pipeline', () => {
     expect((await schedules.list(owner))[0]).toMatchObject({ lastStatus: 'ok' });
     expect(bot.scheduler.nextAt).toEqual(new Date('2026-11-05T11:00:00Z'));
 
-    // The machine slept through the next run: it is skipped, the one after is planned.
-    now = new Date('2026-11-05T13:00:00Z');
+    // The machine slept through the next run for too long: it is skipped, the one after is planned.
+    await database.schedule.updateMany({ data: { updatedAt: new Date('2026-11-04T10:00:00Z') } });
+    now = new Date('2026-11-05T17:01:00Z');
     await bot.scheduler.tick();
     expect(collectSignals).toHaveLength(1);
     expect(bot.scheduler.nextAt).toEqual(new Date('2026-11-06T11:00:00Z'));
   });
 
-  it('reports a busy scheduled run', async () => {
+  it('a scheduled run that comes while a task runs waits for it', async () => {
     collectGate = gate();
     await say('/run collect');
     await say('/schedule score 0 11 * * *');
@@ -964,10 +968,14 @@ describe('Telegram bot on fake Telegram and fake pipeline', () => {
     now = new Date('2026-11-04T11:00:00Z');
     await bot.scheduler.tick();
     await new Promise((resolve) => setImmediate(resolve));
-    expect(telegram.texts().at(-1)).toMatch(/⛔ <b>score<\/b> по расписанию\nзанято: collect/);
+    expect(scoreCalls).toEqual([]);
+    await say('/status');
+    expect(telegram.texts().at(-1)).toContain('<b>В очереди</b>: score по расписанию');
     collectGate.open();
     await bot.settled();
-    expect((await schedules.list(owner))[0]).toMatchObject({ task: 'score', lastStatus: 'busy' });
+    expect(scoreCalls).toHaveLength(1);
+    expect(telegram.texts().at(-1)).toMatch(/^✅ <b>score<\/b> по расписанию/);
+    expect((await schedules.list(owner))[0]).toMatchObject({ task: 'score', lastStatus: 'ok' });
   });
 });
 
@@ -986,6 +994,7 @@ describe('Scheduler alone', () => {
       list: async () => stored,
       find: async (id) => stored.find((item) => item.id === id) ?? null,
       nextRun: (item, after) => (item.enabled ? cronCalendar.next(item.cron, item.timezone, after) : null),
+      missed: () => null,
       fire: (item) => fired.push(item.id),
       now: () => now,
       timer,
