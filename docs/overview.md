@@ -485,6 +485,7 @@ JT — отдельное приложение (свой репозиторий,
 | `GET /api/ai/jobs?evaluation=any&handoff=exclude&limit=100` | `ai:jobs:read` | список To Apply для подачи |
 | `POST /api/ai/jobs/:id/application` | `ai:applications:write` | отметить отправленный отклик |
 | `POST /api/ai/jobs/:id/handoff` | `ai:applications:write` | передать человеку на Manual Apply |
+| `DELETE /api/ai/jobs/:id/handoff` | `ai:applications:write` | вернуть с Manual Apply в To Apply |
 | `DELETE /api/ai/jobs/:id` | `ai:applications:write` | удалить закрытую вакансию |
 
 - **Токен:** создаётся в JT командой `npm run cli -- auth tokens create` со scopes

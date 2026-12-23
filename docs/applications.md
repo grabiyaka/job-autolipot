@@ -150,6 +150,43 @@ manual → «подал сам» (--manual-applied, POST …/manual-applied) →
 | внешняя форма агентом (`submit_fresh`) | `company_site` |
 | «подал сам» из `manual` | `company_site_manual` |
 
+## Вход в LinkedIn ✅
+
+Вакансии LinkedIn отдаются агенту, только если его Chromium вошёл в LinkedIn. `fillNext` проверяет вход один раз за
+прогон и только при наличии вакансий LinkedIn (`LinkedinLoginService`, под уже взятым lock браузера): открывает
+`linkedin.com/feed/` через брокер и смотрит адрес, заголовок и содержимое страницы.
+
+| Результат | Когда |
+|---|---|
+| `ok` | открылась лента: «Start a post», ссылки на авторов или посты |
+| `signed_out` | `/login`, `/authwall`, `/uas`, `/checkpoint`, `/signup`, либо форма входа на самой `/feed` |
+| `unknown` | брокер недоступен, сетевая ошибка, 429, непонятная страница; это **не** значит «вышли из аккаунта» |
+
+- Не `ok` — вакансии LinkedIn агенту не отдаются: без попытки, без затрат, вне лимита, остаются `queued` и в To Apply.
+  Остальные вакансии заполняются. В отчёте — «LinkedIn: отложено вакансий — N…» с причиной (`FillReport.heldLinkedin`).
+- Агент закончил вакансию LinkedIn как `manual` — вход проверяется ещё раз. Если он пропал, а агент остановился на самом
+  LinkedIn, вакансия возвращается в `queued` без передачи в JT (попытка `failed`, затраты посчитаны), остальные вакансии
+  LinkedIn откладываются. Остановка на другом сайте (Workday…) остаётся `manual`. Если клик отправки мог пройти, вакансия,
+  как и раньше, `failed` «отправка не подтверждена» и в очередь не возвращается.
+- Одна названная вакансия LinkedIn (`--job`, `jobId`) — ошибка `LINKEDIN_SIGNED_OUT` (409) или `LINKEDIN_LOGIN_UNKNOWN`
+  (503), статус не меняется. «Аккаунт готов» с формой на другом сайте входа в LinkedIn не требует.
+- ✅ для уже заполненной формы вход заранее не проверяет.
+
+Предупреждения и вход с телефона — [telegram.md](telegram.md#вход-в-linkedin-).
+
+### Вернуть вакансии, ушедшие в manual из-за входа
+
+```bash
+npm run apply -- --user <email> --requeue-login --dry-run   # показать, что подходит
+npm run apply -- --user <email> --requeue-login             # вернуть
+```
+
+Берутся вакансии `manual` со страницей на LinkedIn, у которых последняя попытка тоже `manual`, остановилась на LinkedIn и в
+причине сказано, что LinkedIn не был авторизован («не авторизован в LinkedIn», «нет активной сессии LinkedIn», гостевой
+режим LinkedIn…; `saysLinkedinSignedOut`, при сомнении — не подходит). Каждая сначала возвращается в JT
+(`DELETE /api/ai/jobs/:id/handoff`), затем становится `queued`. JT ответил 404 — остаётся `manual`, это видно в выводе.
+JT недоступен — ничего не меняется, команду можно повторить. То же делает кнопка в боте.
+
 ## Проверка страницы перед агентом
 
 Перед каждым запуском агента сервис делает обычный GET страницы вакансии (`plugins/job-page-probe.ts`: без cookies,
@@ -208,6 +245,7 @@ npm run apply -- --user <email> --list                     # что ждёт ✅
 npm run apply -- --user <email> --submit <applicationId>   # отправить и отметить в JT (внешняя форма — заполнить заново и отправить)
 npm run apply -- --user <email> --reject <applicationId>   # отказаться (ready, needs_input, manual): skipped «отклонено вручную»
 npm run apply -- --user <email> --manual-applied <applicationId>   # подал сам (только manual): applied, JT company_site_manual
+npm run apply -- --user <email> --requeue-login [--dry-run]   # вернуть вакансии, ушедшие в manual без входа в LinkedIn
 npm run apply -- --user <email> --answer <questionId> "<ответ>"
 npm run autoapply [-- --limit N] [--job <id>]   # автоподача: Claude на подписке заполняет и сразу отправляет, без ✅
 ```
@@ -255,6 +293,7 @@ HTTP (нужен вход, видны только свои записи, чуж
 | `server/src/applications/ApplicationContracts.ts` | порты `ApplyAgent`, `ApplyBrowser`, настройки |
 | `server/src/applications/ApplicationRules.ts` | стартовый URL, промпты fill / submit / submit_fresh, схема ответа, исходы → статусы, channel JT, бюджет |
 | `server/src/applications/ApplicationService.ts` | `fillNext`, `submit` (resume или submit_fresh), `markManualApplied`, `reject`, `answerQuestion`, повтор отметки в JT |
+| `server/src/searches/LinkedinLoginService.ts`, `LinkedinLoginRules.ts` | проверка входа в LinkedIn: `check()` под lock браузера, `latest()` — последний результат `{ status, checkedAt }` |
 | `server/src/applications/ApplicationRepository.ts` | `applications`, `questions` по владельцу вакансии |
 | `server/src/applications/ApplicationRoutes.ts`, `…Controller.ts` | HTTP |
 | `server/framework/composition/create-applications.ts` | плагин агента как `ApplyAgent`, lock, путь резюме, сборка для CLI и бота |
@@ -275,4 +314,5 @@ HTTP (нужен вход, видны только свои записи, чуж
 - живая проверка автоотправки (`APPLY_AUTO_SUBMIT=true`) на Easy Apply: отправка, скриншоты, отметка в JT;
 - скриншоты: на 2026-11-06 `browser_take_screenshot` в агентском Chromium (Xvfb, `--enable-gpu-rasterization`)
   падает по таймауту 5 с, картинок нет; доходит ли картинка MCP до PostToolUse-хука `claude`, ещё не проверено вживую;
+- живая проверка признаков ленты и выхода из LinkedIn (`LinkedinLoginRules.ts`) на настоящей странице: пока только на фейках;
 - колонки `screenshotBefore/After` не заполняются (пути скриншотов лежат в `applications.result`).
