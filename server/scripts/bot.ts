@@ -78,6 +78,7 @@ async function main(): Promise<void> {
       if (shutdown.signal.aborted) return;
       consoleOutput.warn(`${signal}: останавливаю бота, текущая задача дописывает шаг…`);
       bot.scheduler.stop();
+      bot.linkedin?.stop();
       bot.runner.stop();
       shutdown.abort();
     };
@@ -88,6 +89,7 @@ async function main(): Promise<void> {
     await bot.scheduler.refresh();
     const next = bot.scheduler.nextAt;
     console.log(`Бот запущен для ${owner.email}; чат ${settings.chatId}; ближайший запуск по расписанию: ${next ? next.toISOString() : 'нет'}.`);
+    bot.linkedin?.start();
     await Promise.all([bot.poll(shutdown.signal, pause), remote?.poll(shutdown.signal)]);
     // The runs end (stopped above) and their outcomes still go to Telegram and Job-Tracker.
     await Promise.all([bot.settled(), remote?.settled()]);

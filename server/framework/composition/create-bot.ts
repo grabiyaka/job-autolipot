@@ -15,9 +15,11 @@ import { UserRepository } from '../../src/users/UserRepository.js';
 import { createCollector } from './create-collector.js';
 import { createHunter } from './create-hunter.js';
 import { createScorer } from './create-scorer.js';
+import { createLinkedinLogin } from './create-linkedin-login.js';
 import { createSearchService } from './create-searches.js';
 import type { ClaudeAgentConfig } from '../../plugins/claude-agent.js';
 import type { ApplyEnvSettings, HuntEnvSettings, RemoteBrowserEnvSettings } from '../../plugins/environment.js';
+import { linkedinAlertStore } from '../../plugins/linkedin-alert-store.js';
 import { remoteBrowser } from '../../plugins/remote-browser.js';
 import { createJobTrackerClient } from '../../plugins/job-tracker.js';
 import { applyBrowserLock, applySettings, claudeApplyAgent, createApplicationService, jobPageProbe } from './create-applications.js';
@@ -52,6 +54,8 @@ export function createBot(settings: BotSettings) {
   const clock = { now: () => new Date() };
   const jobs = new JobService(new JobRepository(prisma));
   const answers = new AnswerService(new AnswerRepository(prisma));
+  // One login check for the whole process, so `latest()` is what applying, collecting or the bot saw last.
+  const linkedin = createLinkedinLogin(settings.browserSocket);
   const applications = createApplicationService(prisma, {
     jobs, answers,
     users: { async profile(userId) { const found = await users.findById(userId); return found && !found.disabled ? found.user : null; } },
@@ -61,18 +65,21 @@ export function createBot(settings: BotSettings) {
     settings: applySettings(settings.apply),
     clock,
     pageProbe: jobPageProbe(),
+    linkedin,
   });
   return {
     jobs,
     searches: createSearchService(prisma, jobs, clock, { log: settings.log, browserSocket: settings.browserSocket }),
     answers,
     applications,
+    linkedin,
+    linkedinAlerts: linkedinAlertStore(),
     remoteBrowser: settings.remoteBrowser ? remoteBrowser(settings.remoteBrowser) : null,
     schedules: new ScheduleService(new ScheduleRepository(prisma), cronCalendar, clock, { timezone: settings.timezone }),
     pipeline: {
       trackerConfigured: settings.tracker !== null,
       lockBrowser: (task: string) => acquireBrowserLock({ task: `bot:${task}` }),
-      openCollector: (log: Logger = settings.log) => createCollector(settings.databaseUrl, settings.browserSocket, log),
+      openCollector: (log: Logger = settings.log) => createCollector(settings.databaseUrl, settings.browserSocket, log, linkedin),
       openHunter: (log: Logger = settings.log) => createHunter(settings.databaseUrl, { log, agentConfig: settings.huntAgentConfig, hunt: settings.hunt }),
       openScorer: () => createScorer(settings.databaseUrl, { ollama: settings.ollama, tracker: settings.tracker }),
     },

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { PrismaClient } from '../generated/prisma/client.js';
 import { acquireBrowserLock, BrowserBusyError } from '../plugins/browser-lock.js';
+import type { LinkedinAlertState } from '../plugins/linkedin-alert-store.js';
 import type { RemoteBrowserEnd, RemoteBrowserPort } from '../plugins/remote-browser.js';
 import { cronCalendar } from '../plugins/cron.js';
 import { createPrismaClient } from '../plugins/database.js';
@@ -23,7 +24,10 @@ import { ScheduleService } from '../src/schedules/ScheduleService.js';
 import type { Schedule } from '../src/schedules/ScheduleService.js';
 import type { ScoringOptions, ScoringReport } from '../src/scoring/ScoringService.js';
 import type { HuntReport, HuntResult } from '../src/searches/HuntService.js';
+import { LinkedinLoginService } from '../src/searches/LinkedinLoginService.js';
 import type { Search, SearchRunReport } from '../src/searches/SearchService.js';
+import { BrowserUnavailableError } from '../src/searches/SearchTypes.js';
+import type { LinkedinLoginStatus } from '../src/searches/SearchTypes.js';
 import { createTestDatabase } from './auth-fixture.js';
 import { agentAnswer, createTestApplier, FakeAgent, FakeApplyTracker, linkedinUrl } from './apply-fixture.js';
 
@@ -110,6 +114,12 @@ describe('bot commands', () => {
     expect(parseCallback('a:br:app-1')).toEqual({ kind: 'application', action: 'openBrowser', id: 'app-1' });
     expect(parseCallback('a:acc:app-1')).toEqual({ kind: 'application', action: 'accountReady', id: 'app-1' });
     expect(parseCallback('a:bx:app-1')).toEqual({ kind: 'application', action: 'closeBrowser', id: 'app-1' });
+    expect(parseCallback('l:in')).toEqual({ kind: 'linkedin', action: 'signedIn' });
+    expect(parseCallback('l:rq')).toEqual({ kind: 'linkedin', action: 'requeue' });
+    expect(parseCallback('l:xx')).toBeNull();
+    expect(parseCommand('/login')).toEqual({ kind: 'login' });
+    expect(menuCommands.map((item) => item.command)).toContain('login');
+    expect(helpText).toContain('/login');
     expect(parseCallback('a:del:app-1')).toBeNull();
     expect(parseCallback('x')).toBeNull();
     expect(parseCallback(undefined)).toBeNull();
@@ -312,6 +322,7 @@ describe('Telegram bot on fake Telegram and fake pipeline', () => {
   let submitGate: ReturnType<typeof gate> | null;
   let applicationCalls: string[];
   let remote: ReturnType<typeof fakeRemoteBrowser>;
+  let linkedinStatus: LinkedinLoginStatus;
 
   beforeAll(async () => {
     testDatabase = createTestDatabase();
@@ -353,11 +364,22 @@ describe('Telegram bot on fake Telegram and fake pipeline', () => {
 
     applyTracker = new FakeApplyTracker();
     applyAgent = new FakeAgent();
-    const applier = createTestApplier(database, { tracker: applyTracker, agent: applyAgent, lockPath, now: () => now });
+    const applier = createTestApplier(database, { tracker: applyTracker, agent: applyAgent, lockPath, now: () => now, linkedin: { check: (signal) => linkedin.check(signal) } });
     const counts = { found: 3, scored: 0, rejected: 5, queued: 2, applying: 0, applied: 0, needs_input: 0, failed: 0, skipped: 1, manual: 1 } as Record<JobStatus, number>;
     submitGate = null;
     applicationCalls = [];
     remote = fakeRemoteBrowser();
+    linkedinStatus = 'ok';
+    let alerts: LinkedinAlertState | null = null;
+    const linkedin = new LinkedinLoginService({
+      open: async (url) => {
+        if (linkedinStatus === 'unknown') throw new BrowserUnavailableError('нет брокера');
+        return { url: linkedinStatus === 'ok' ? url : 'https://www.linkedin.com/login', title: 'LinkedIn', status: 200 };
+      },
+      currentPage: async () => ({ url: 'https://www.linkedin.com/feed/', title: 'Feed | LinkedIn' }),
+      text: async () => ({ url: 'https://www.linkedin.com/feed/', text: 'Start a post' }),
+      links: async () => ({ url: 'https://www.linkedin.com/feed/', links: [] }),
+    }, { now: () => now }, async () => {});
     // The real service, with the calls the bot makes written down and ✅ held open by `submitGate`.
     const real: ApplicationApi = applier.applications;
     const applications: BotServices['applications'] = {
@@ -373,6 +395,7 @@ describe('Telegram bot on fake Telegram and fake pipeline', () => {
       pending: (ownerId) => real.pending(ownerId),
       setQuestionMessage: (...args) => real.setQuestionMessage(...args),
       findQuestionByMessage: (...args) => real.findQuestionByMessage(...args),
+      requeueLoginManual: (...args) => real.requeueLoginManual(...args),
     };
     const services: BotServices = {
       jobs: {
@@ -413,6 +436,8 @@ describe('Telegram bot on fake Telegram and fake pipeline', () => {
       schedules,
       applications,
       remoteBrowser: remote.port,
+      linkedin,
+      linkedinAlerts: { load: () => alerts, save: (state) => { alerts = state; } },
       pipeline: {
         get trackerConfigured() { return trackerConfigured; },
         lockBrowser: (task) => acquireBrowserLock({ task: `bot:${task}`, path: lockPath }),
@@ -913,6 +938,64 @@ describe('Telegram bot on fake Telegram and fake pipeline', () => {
     // An attempt that is not manual any more.
     await press('cb-open7', browserButton(0).data!);
     expect(telegram.sent.at(-1)).toMatchObject({ method: 'answerCallbackQuery', callbackText: 'Вакансия уже не ждёт подачи вручную.' });
+  });
+
+  it('LinkedIn login: held jobs, the warning, the remote browser, «Я вошёл» and the lost jobs back', async () => {
+    const row = (id: string, number: number) => ({ id, url: linkedinUrl(number), title: `Job ${id}`, company: 'Acme', source: 'linkedin' });
+    const press = (data: string) => bot.handleUpdate({ update_id: ++updateId, callback_query: { id: 'cb', data, message: { message_id: 90, chat: { id: chatId } } } });
+    const count = (text: string) => telegram.texts().filter((item) => item.includes(text)).length;
+    applyTracker.toApply = [row('jt-1', 4000000401)];
+    applyAgent.steps.push(agentAnswer('manual', { summary: 'браузер не авторизован в LinkedIn' }));
+    await say('/run apply');
+    await bot.settled();
+    expect(applyTracker.handoffs).toHaveLength(1);
+
+    // Signed out: nothing goes to the agent, the owner is warned once although both runs found it.
+    linkedinStatus = 'signed_out';
+    applyTracker.toApply = [...applyTracker.toApply, row('jt-2', 4000000402)];
+    await say('/run apply');
+    await bot.settled();
+    await say('/run apply');
+    await bot.settled();
+    expect(applyAgent.requests).toHaveLength(1);
+    expect(count('⚠️ <b>В браузере агента нет входа в LinkedIn.</b>')).toBe(1);
+    expect(count('LinkedIn: отложено вакансий — 1, остались в To Apply')).toBe(2);
+    await say('/status');
+    expect(telegram.texts().at(-1)).toContain('<b>LinkedIn</b>: ⚠️ нет входа (/login)');
+
+    // The remote browser on the login page takes the slot, so a check does not touch the tab.
+    await press('l:br');
+    expect(remote.events).toEqual(['open https://www.linkedin.com/login']);
+    expect(telegram.sent.at(-1)!.text).toContain('Браузер открыт: LinkedIn');
+    expect(telegram.sent.at(-1)!.keyboard!.flat().map((button) => button.data ?? button.webApp)).toEqual(['https://rb.example.test:8444/s/token', 'l:in', 'l:bx']);
+    await say('/login');
+    await bot.settled();
+    expect(telegram.texts().at(-1)).toContain('Вход в LinkedIn не проверен: занято: браузер');
+    // «Аккаунт готов» of a job does not close it.
+    await press('a:acc:other');
+    expect(telegram.sent.at(-1)!.callbackText).toContain('Открыт браузер для входа в LinkedIn');
+
+    linkedinStatus = 'ok';
+    await press('l:in');
+    await bot.settled();
+    expect(remote.events.at(-1)).toBe('close');
+    expect(telegram.sent.at(-1)!.text).toContain('Вход в LinkedIn восстановлен');
+    expect(telegram.sent.at(-1)!.keyboard).toEqual([[{ text: '↩️ Вернуть в To Apply (1)', data: 'l:rq' }]]);
+    await press('l:rq');
+    await bot.settled();
+    expect(telegram.texts().at(-1)).toContain('Возвращено в To Apply: 1 из 1');
+    expect(applyTracker.handoffs).toEqual([]);
+    expect(await database.job.findFirstOrThrow({ where: { trackerId: 'jt-1' } })).toMatchObject({ status: 'queued' });
+    acquireBrowserLock({ task: 'probe', path: lockPath }).release();
+    expect(bot.runner.busyText()).toBeNull();
+
+    // Unknown: no claim that the owner is signed out.
+    linkedinStatus = 'unknown';
+    await say('/login');
+    await bot.settled();
+    expect(telegram.texts().at(-1)).toContain('проверить вход не удалось (нет брокера)');
+    await press('l:bx');
+    expect(telegram.sent.at(-1)!.callbackText).toBe('Браузер уже закрыт.');
   });
 
   it('shows status, queued and the answer bank, and adds an answer from Telegram', async () => {
