@@ -472,7 +472,8 @@ LinkedIn Easy Apply и останавливается перед Submit. Поп�
 ## 6. Связь с Job-Tracker
 
 JT — отдельное приложение (свой репозиторий, Postgres). Контракт AI API описан в `docs/AI_API.md`
-репозитория Job-Tracker. Используемые эндпоинты ([plugins/job-tracker.ts](../server/plugins/job-tracker.ts)):
+репозитория Job-Tracker, серверы и диагностика связи — в [job-tracker-connection.md](job-tracker-connection.md).
+Используемые эндпоинты ([plugins/job-tracker.ts](../server/plugins/job-tracker.ts)):
 
 | Запрос | Scope | Зачем |
 | --- | --- | --- |
@@ -481,16 +482,21 @@ JT — отдельное приложение (свой репозиторий,
 | `POST /api/ai/jobs/batch` | `ai:jobs:write` | до 50 вакансий в To Apply |
 | `GET /api/ai/jobs?evaluation=none&limit=100` | `ai:jobs:read` | записи без оценки — для досылки |
 | `PATCH /api/ai/jobs/:id/evaluation` | `ai:jobs:evaluate` | добавить оценку |
+| `GET /api/ai/jobs?evaluation=any&handoff=exclude&limit=100` | `ai:jobs:read` | список To Apply для подачи |
+| `POST /api/ai/jobs/:id/application` | `ai:applications:write` | отметить отправленный отклик |
+| `POST /api/ai/jobs/:id/handoff` | `ai:applications:write` | передать человеку на Manual Apply |
+| `DELETE /api/ai/jobs/:id` | `ai:applications:write` | удалить закрытую вакансию |
 
 - **Токен:** создаётся в JT командой `npm run cli -- auth tokens create` со scopes
-  `ai:profile:read,ai:jobs:read,ai:jobs:write,ai:jobs:evaluate`, кладётся в `JOB_TRACKER_TOKEN`,
+  `ai:profile:read,ai:jobs:read,ai:jobs:write,ai:jobs:evaluate,ai:applications:write`, кладётся в `JOB_TRACKER_TOKEN`,
   передаётся заголовком `Authorization: Bearer …` и не попадает в тексты ошибок.
 - **Привязка пользователя.** Один токен — один пользователь JT. Работать с JT может только пользователь
   autopilot с тем же email (сравнение без учёта регистра). Остальным — 404 `TRACKER_NOT_LINKED`,
   в `npm run score` они «пропущены».
 - **Что уходит в JT:** только `queued`-вакансии (название, компания, URL, описание до 100 000 символов,
   локация, источник, `externalId`, дата публикации) и оценка (`score`, `verdict`, `summary` = `why`,
-  `redFlags`, `profileRevision`, `evaluatorName: job-autopilot`, `model`).
+  `redFlags`, `profileRevision`, `evaluatorName: job-autopilot`, `model`), а после подачи — её итог:
+  отметка об отклике, передача на Manual Apply с причиной или удаление закрытой вакансии.
 - **Что не уходит:** отсеянные и пропущенные вакансии, `raw`, `matchedSkills`/`missingSkills`,
   пользователи и сессии autopilot.
 

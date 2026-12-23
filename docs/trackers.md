@@ -5,7 +5,8 @@
 отобранные (`queued`) вакансии вместе с оценкой. Обмен идёт через AI API JT (`/api/ai/*`, контракт описан в
 `docs/AI_API.md` репозитория Job-Tracker). Код лежит в [server/src/trackers](../server/src/trackers), HTTP-клиент — в
 [server/plugins/job-tracker.ts](../server/plugins/job-tracker.ts).
-Место этого домена во всём конвейере — в [overview.md](overview.md#43-передача-в-job-tracker-).
+Место этого домена во всём конвейере — в [overview.md](overview.md#43-передача-в-job-tracker-),
+серверы, токен со всеми scopes и диагностика связи — в [job-tracker-connection.md](job-tracker-connection.md).
 
 ## Настройка
 

@@ -22,6 +22,7 @@
 |---|---|
 | [collector-plan.md](collector-plan.md) | этап 1 «Сбор»: как устроен сборщик, интерфейс модуля источника, что берёт на себя ядро (дедуп, лимиты, паузы), детали LinkedIn |
 | [jobs.md](jobs.md) | домен `jobs`: статусы вакансии и переходы, HTTP API `/api/jobs`, API для этапов конвейера |
+| [job-tracker-connection.md](job-tracker-connection.md) | связь с Job-Tracker целиком: серверы (home-server ↔ racknerd), токен и scopes, все запросы, что при сбое, диагностика, обновление |
 | [trackers.md](trackers.md) | интеграция с Job-Tracker: настройка токена, откуда берётся профиль для оценки, отправка `queued` вакансий в To Apply |
 | [telegram.md](telegram.md) | Telegram-бот и расписание: команды, настройки `.env`, «одна задача за раз» и lock браузера, отчёты, деплой под systemd |
 | [applications.md](applications.md) | Подача: To Apply → агент → стоп перед Submit → ✅ → отметка в JT; статусы, вопросы агента, лимиты, CLI и HTTP |
