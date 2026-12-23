@@ -84,6 +84,24 @@ export class SourceStopError extends Error {
   override name = 'SourceStopError';
 }
 
+// ── LinkedIn login of the shared browser ──
+
+/** `unknown`: the check could not tell (no broker, a network error, an unexpected page) — never read it as signed out. */
+export type LinkedinLoginStatus = 'ok' | 'signed_out' | 'unknown';
+/** `checkedAt` is null until the first check of this process. */
+export type LinkedinLogin = Readonly<{ status: LinkedinLoginStatus; checkedAt: string | null }>;
+/** `detail`: the page or the error the answer comes from, for messages and logs. */
+export type LinkedinLoginCheck = LinkedinLogin & Readonly<{ detail: string }>;
+
+export interface LinkedinLoginApi {
+  /** Opens /feed in the shared tab; the caller holds the browser lock. Never throws: a failure is `unknown`. */
+  check(signal?: AbortSignal): Promise<LinkedinLoginCheck>;
+  /** The result of the last finished check, without touching the browser. */
+  latest(): LinkedinLogin;
+  /** Called after every finished check, whoever asked for it. */
+  subscribe(listener: (result: LinkedinLoginCheck) => void): void;
+}
+
 export type SourceContext = Readonly<{
   http: HttpClient;
   browser: Browser;

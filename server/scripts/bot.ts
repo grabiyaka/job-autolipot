@@ -74,6 +74,7 @@ async function main(): Promise<void> {
         owner, applications: app.applications, schedules: app.schedules,
         refill: { start: (job) => bot.refill(job), waitText: () => bot.refillWait() },
         replan: () => bot.scheduler.refresh(),
+        linkedin: () => app.linkedin.latest(),
       }, { out: consoleOutput, pause, now: () => new Date() })
       : null;
     if (!remote) consoleOutput.warn('Job-Tracker не настроен (JOB_TRACKER_URL, JOB_TRACKER_TOKEN): команды со страницы Job-Tracker выключены.');
@@ -81,6 +82,7 @@ async function main(): Promise<void> {
     const stop = (signal: string) => {
       if (shutdown.signal.aborted) return;
       consoleOutput.warn(`${signal}: останавливаю бота, текущая задача дописывает шаг…`);
+      bot.linkedin?.stop();
       bot.shutdown();
       shutdown.abort();
     };
@@ -91,6 +93,7 @@ async function main(): Promise<void> {
     await bot.resume();
     const next = bot.scheduler.nextAt;
     console.log(`Бот запущен для ${owner.email}; чат ${settings.chatId}; ближайший запуск по расписанию: ${next ? next.toISOString() : 'нет'}.`);
+    bot.linkedin?.start();
     await Promise.all([bot.poll(shutdown.signal, pause), remote?.poll(shutdown.signal)]);
     // The runs end (stopped above) and their outcomes still go to Telegram and Job-Tracker.
     await Promise.all([bot.settled(), remote?.settled()]);

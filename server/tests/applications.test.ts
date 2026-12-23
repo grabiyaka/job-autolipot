@@ -6,14 +6,14 @@ import { buildServer } from '../app.js';
 import type { PrismaClient } from '../generated/prisma/client.js';
 import { acquireBrowserLock, BrowserBusyError } from '../plugins/browser-lock.js';
 import { createPrismaClient } from '../plugins/database.js';
-import { applyCommand, fillLines, pendingLines } from '../scripts/apply-cli.js';
+import { applyCommand, fillLines, pendingLines, requeueLines } from '../scripts/apply-cli.js';
 import {
   applyStartUrl, attemptKind, budgetDayStart, buildApplyPrompt, buildSubmitFreshPrompt, buildSubmitPrompt, decideByOutcome, escapeTagText,
   fillOutcomes, fillSchema, isLinkedinJobPage, linkedinJobUrl, maybeSubmitted, parseAgentAnswer, questionTexts, submitFreshOutcomes,
   submitFreshSchema, submitSchema, trackerChannel, usd, withinBudget,
 } from '../src/applications/ApplicationRules.js';
 import type { ApplicationView } from '../src/applications/ApplicationTypes.js';
-import { agentAnswer, agentFailure, createTestApplier, FakeAgent, FakeApplyTracker, FakePageProbe, linkedinUrl, testApplySettings } from './apply-fixture.js';
+import { agentAnswer, agentFailure, createTestApplier, FakeAgent, FakeApplyTracker, FakeLinkedin, FakePageProbe, linkedinUrl, testApplySettings } from './apply-fixture.js';
 import { createAuthFixture, createTestDatabase, testAuth } from './auth-fixture.js';
 
 describe('ApplicationRules', () => {
@@ -163,6 +163,8 @@ describe('apply CLI arguments', () => {
     expect(applyCommand(['--user', 'u', '--reject', 'a1'])).toEqual({ action: 'reject', user: 'u', applicationId: 'a1' });
     expect(applyCommand(['--user', 'u', '--manual-applied', 'a1'])).toEqual({ action: 'manualApplied', user: 'u', applicationId: 'a1' });
     expect(applyCommand(['--user', 'u', '--answer', 'q1', '1 year'])).toEqual({ action: 'answer', user: 'u', questionId: 'q1', answer: '1 year' });
+    expect(applyCommand(['--user', 'u', '--requeue-login'])).toEqual({ action: 'requeueLogin', user: 'u', dryRun: false });
+    expect(applyCommand(['--requeue-login', '--dry-run'])).toEqual({ action: 'requeueLogin', user: null, dryRun: true });
     expect(applyCommand(['--help'])).toEqual({ action: 'help' });
   });
 
@@ -177,6 +179,8 @@ describe('apply CLI arguments', () => {
     expect(() => applyCommand(['--user', 'u', '--list', '--limit', '2'])).toThrow(/только для заполнения/);
     expect(() => applyCommand(['--user', 'u', '--answer', 'q1'])).toThrow(/ответ/);
     expect(() => applyCommand(['--user', 'u', 'extra'])).toThrow(/Лишние/);
+    expect(() => applyCommand(['--dry-run'])).toThrow(/--requeue-login/);
+    expect(() => applyCommand(['--requeue-login', '--list'])).toThrow(/одно из/);
   });
 });
 
@@ -609,6 +613,158 @@ describe('ApplicationService on SQLite with a fake agent and a fake Job-Tracker'
     expect(report.lines.map((line) => line.status)).toEqual(['manual', 'ready']);
     expect((await jobOf('jt-12')).status).toBe('manual');
     expect(tracker.handoffs).toEqual([]);
+  });
+
+  // ── LinkedIn login ──
+
+  const withLinkedin = (options: { autoSubmit?: boolean; maxPerRun?: number } = {}) => {
+    const linkedin = new FakeLinkedin();
+    applier = createTestApplier(prisma, { tracker, agent, lockPath, linkedin, settings: { ...testApplySettings, ...options } });
+    return linkedin;
+  };
+  const external = 'https://boards.greenhouse.io/acme/jobs/77';
+
+  it('without a LinkedIn login only the other jobs are filled; LinkedIn ones stay queued and in To Apply', async () => {
+    for (const status of ['signed_out', 'unknown'] as const) {
+      await prisma.job.deleteMany({});
+      agent.requests = [];
+      const linkedin = withLinkedin({ maxPerRun: 1 });
+      linkedin.statuses = [status];
+      tracker.toApply = [row('jt-1', linkedinUrl(4000000001)), row('jt-2', external), row('jt-3', linkedinUrl(4000000003))];
+      agent.steps.push(agentAnswer('ready_to_submit', { kind: 'external', applyUrl: external }));
+      const report = await applier.applications.fillNext(ownerId);
+      // Held jobs do not take the one run the limit allows.
+      expect(report.lines.map((line) => [line.title, line.status])).toEqual([['Job jt-2', 'ready']]);
+      expect(report).toMatchObject({ stopped: 'end', heldLinkedin: { count: 2, login: status } });
+      expect(linkedin.checks).toBe(1);
+      expect(agent.requests).toHaveLength(1);
+      for (const id of ['jt-1', 'jt-3']) expect((await jobOf(id)).status).toBe('queued');
+      expect(await prisma.application.count()).toBe(1);
+      expect(tracker.handoffs).toEqual([]);
+      const text = fillLines(report).join('\n');
+      expect(text).toContain('LinkedIn: отложено вакансий — 2, остались в To Apply');
+      expect(text.includes('нет входа')).toBe(status === 'signed_out');
+      // The browser is free again.
+      acquireBrowserLock({ task: 'probe', path: lockPath }).release();
+    }
+  });
+
+  it('checks the login under the lock the run holds, and not at all without LinkedIn jobs', async () => {
+    const linkedin = withLinkedin();
+    let held = false;
+    const check = linkedin.check.bind(linkedin);
+    linkedin.check = async () => {
+      try { acquireBrowserLock({ task: 'probe', path: lockPath }); } catch (error) { held = error instanceof BrowserBusyError; }
+      return check();
+    };
+    tracker.toApply = [row('jt-2', external)];
+    agent.steps.push(agentAnswer('ready_to_submit', { kind: 'external', applyUrl: external }), agentAnswer('ready_to_submit'), agentAnswer('ready_to_submit'));
+    await applier.applications.fillNext(ownerId);
+    expect(linkedin.checks).toBe(0);
+    tracker.toApply = [row('jt-1', linkedinUrl(4000000001)), row('jt-3', linkedinUrl(4000000003))];
+    const report = await applier.applications.fillNext(ownerId);
+    expect(report.lines).toHaveLength(2);
+    expect(report.heldLinkedin).toBeUndefined();
+    expect(linkedin.checks).toBe(1);
+    expect(held).toBe(true);
+  });
+
+  it('a login lost during the run: the job goes back to the queue and the rest of LinkedIn is held', async () => {
+    const linkedin = withLinkedin({ autoSubmit: true });
+    linkedin.statuses = ['ok', 'signed_out'];
+    tracker.toApply = [row('jt-1', linkedinUrl(4000000001)), row('jt-2', external), row('jt-3', linkedinUrl(4000000003))];
+    agent.steps.push(agentAnswer('manual', { summary: 'гостевой режим' }), agentAnswer('submitted', { kind: 'external', applyUrl: external }));
+    const report = await applier.applications.fillNext(ownerId);
+    expect(report.lines.map((line) => line.status)).toEqual(['failed', 'applied']);
+    expect(report.lines[0]!.note).toContain('вернулась в очередь');
+    expect(report).toMatchObject({ manual: [], heldLinkedin: { count: 1, login: 'signed_out' } });
+    expect((await jobOf('jt-1')).status).toBe('queued');
+    expect((await jobOf('jt-3')).status).toBe('queued');
+    expect(tracker.handoffs).toEqual([]);
+    // What the run cost is still counted.
+    expect((await prisma.application.findFirstOrThrow({ where: { job: { trackerId: 'jt-1' } } })).costMicros).toBe(20_000);
+  });
+
+  it('a possible send is never queued again, and a stop on another site stays manual', async () => {
+    const linkedin = withLinkedin({ autoSubmit: true });
+    linkedin.statuses = ['ok', 'signed_out'];
+    tracker.toApply = [row('jt-1', linkedinUrl(4000000001))];
+    agent.toolCalls = [{ tool: 'mcp__playwright__browser_click', decision: 'allow', submit: true }];
+    agent.steps.push(agentAnswer('manual', { summary: 'просит войти' }));
+    expect((await applier.applications.fillNext(ownerId)).lines[0]).toMatchObject({ status: 'failed', note: expect.stringContaining('отправка не подтверждена') });
+    expect((await jobOf('jt-1')).status).toBe('failed');
+    expect(linkedin.checks).toBe(1);
+
+    linkedin.statuses = ['ok', 'signed_out'];
+    agent.toolCalls = [];
+    tracker.toApply = [row('jt-2', linkedinUrl(4000000002)), row('jt-3', linkedinUrl(4000000003))];
+    agent.steps.push(agentAnswer('manual', { kind: 'external', applyUrl: 'https://acme.wd3.myworkdayjobs.com/1', summary: 'Workday' }));
+    const report = await applier.applications.fillNext(ownerId);
+    expect(report.lines.map((line) => line.status)).toEqual(['manual']);
+    expect(report.heldLinkedin).toMatchObject({ count: 1, login: 'signed_out' });
+    expect((await jobOf('jt-2')).status).toBe('manual');
+
+    // The login could not be checked again: the agent's answer stands.
+    linkedin.statuses = ['ok', 'unknown'];
+    tracker.toApply = [row('jt-4', linkedinUrl(4000000004))];
+    agent.steps.push(agentAnswer('manual', { summary: 'капча' }));
+    expect((await applier.applications.fillNext(ownerId)).lines[0]!.status).toBe('manual');
+  });
+
+  it('a named LinkedIn job gets a clear error; «Аккаунт готов» on another site does not need LinkedIn', async () => {
+    const linkedin = withLinkedin();
+    const workday = 'https://acme.wd3.myworkdayjobs.com/1';
+    tracker.toApply = [row('jt-1', linkedinUrl(4000000001))];
+    agent.steps.push(agentAnswer('manual', { kind: 'external', applyUrl: workday, summary: 'аккаунт' }));
+    await applier.applications.fillNext(ownerId);
+    linkedin.statuses = ['signed_out'];
+    await expect(applier.applications.fillNext(ownerId, { jobId: 'jt-1' })).rejects.toMatchObject({ code: 'LINKEDIN_SIGNED_OUT', statusCode: 409, message: expect.stringContaining('/login') });
+    linkedin.statuses = ['unknown'];
+    await expect(applier.applications.fillNext(ownerId, { jobId: 'jt-1' })).rejects.toMatchObject({ code: 'LINKEDIN_LOGIN_UNKNOWN', statusCode: 503 });
+    expect((await jobOf('jt-1')).status).toBe('manual');
+    expect(agent.requests).toHaveLength(1);
+    agent.steps.push(agentAnswer('ready_to_submit', { kind: 'external', applyUrl: workday }));
+    expect((await applier.applications.fillNext(ownerId, { jobId: 'jt-1', accountReady: true })).lines[0]!.status).toBe('ready');
+  });
+
+  it('--requeue-login returns only the jobs lost to the missing login', async () => {
+    const signedOut = 'браузер не авторизован в LinkedIn, страница в гостевом режиме';
+    tracker.toApply = [
+      row('jt-1', linkedinUrl(4000000001)), row('jt-2', linkedinUrl(4000000002)), row('jt-3', linkedinUrl(4000000003)),
+      row('jt-4', external), row('jt-5', linkedinUrl(4000000005)),
+    ];
+    agent.steps.push(
+      agentAnswer('manual', { summary: signedOut }), agentAnswer('manual', { summary: 'капча' }), agentAnswer('manual', { summary: signedOut }),
+      agentAnswer('manual', { summary: signedOut, kind: 'external', applyUrl: external }),
+      agentAnswer('manual', { summary: `${signedOut}; дальше Workday`, kind: 'external', applyUrl: 'https://acme.wd3.myworkdayjobs.com/1' }),
+    );
+    await applier.applications.fillNext(ownerId);
+    expect(tracker.handoffs).toHaveLength(5);
+
+    const listed = await applier.applications.requeueLoginManual(ownerId, { dryRun: true });
+    expect(listed.map((line) => [line.title, line.outcome]).sort()).toEqual([['Job jt-1', 'matched'], ['Job jt-3', 'matched']]);
+    expect(requeueLines(listed, true).join('\n')).toContain('Подходит: 2. Ничего не изменено');
+    expect(tracker.handoffs).toHaveLength(5);
+    expect(await applier.applications.requeueLoginManual(strangerId)).toEqual([]);
+
+    // JT is down: nothing changes, and it can be repeated.
+    tracker.handoffDown = true;
+    expect((await applier.applications.requeueLoginManual(ownerId)).map((line) => line.outcome)).toEqual(['failed', 'failed']);
+    expect((await jobOf('jt-1')).status).toBe('manual');
+    tracker.handoffDown = false;
+
+    // JT answers 404 for one of them: it stays manual.
+    tracker.toApply = tracker.toApply.filter((item) => item.id !== 'jt-3');
+    const done = await applier.applications.requeueLoginManual(ownerId);
+    expect(done.map((line) => [line.title, line.outcome]).sort()).toEqual([['Job jt-1', 'returned'], ['Job jt-3', 'not_in_tracker']]);
+    expect((await jobOf('jt-1')).status).toBe('queued');
+    expect((await jobOf('jt-3')).status).toBe('manual');
+    expect(tracker.handoffs.map((item) => item.jobId)).not.toContain('jt-1');
+    expect(requeueLines(done, false).at(-1)).toBe('Возвращено в To Apply: 1 из 2.');
+
+    // The next run takes the returned job again.
+    agent.steps.push(agentAnswer('ready_to_submit'));
+    expect((await applier.applications.fillNext(ownerId)).lines.map((line) => [line.title, line.status])).toEqual([['Job jt-1', 'ready']]);
   });
 });
 

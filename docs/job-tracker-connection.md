@@ -72,6 +72,7 @@ npm run cli -- auth tokens create --name "job-autopilot" \
 | начало подачи (`apply`) | `GET /api/ai/jobs?evaluation=any&handoff=exclude` | `ai:jobs:read` | — (список To Apply) |
 | отклик отправлен | `POST /api/ai/jobs/:id/application` | `ai:applications:write` | To Apply → отклик со статусом `APPLIED` |
 | агент не смог подать или вакансия не подходит | `POST /api/ai/jobs/:id/handoff` | `ai:applications:write` | To Apply → страница Manual Apply с причиной |
+| вакансия ушла туда из-за пропавшего входа в LinkedIn (`--requeue-login`, кнопка в боте) | `DELETE /api/ai/jobs/:id/handoff` | `ai:applications:write` | Manual Apply → снова To Apply |
 | вакансия закрыта | `DELETE /api/ai/jobs/:id` | `ai:applications:write` | запись удаляется из To Apply |
 
 Путь вакансии через оба приложения:

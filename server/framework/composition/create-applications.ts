@@ -15,7 +15,7 @@ import { createJobPageProbe } from '../../plugins/job-page-probe.js';
 import { AnswerRepository } from '../../src/answers/AnswerRepository.js';
 import { AnswerService } from '../../src/answers/AnswerService.js';
 import { ApplyAgentError } from '../../src/applications/ApplicationContracts.js';
-import type { ApplyAgent, ApplyBrowser, ApplySettings, JobPageProbe } from '../../src/applications/ApplicationContracts.js';
+import type { ApplyAgent, ApplyBrowser, ApplySettings, JobPageProbe, LinkedinGate } from '../../src/applications/ApplicationContracts.js';
 import { ApplicationRepository } from '../../src/applications/ApplicationRepository.js';
 import { ApplicationService } from '../../src/applications/ApplicationService.js';
 import { usdToMicros } from '../../src/applications/ApplicationRules.js';
@@ -24,6 +24,7 @@ import { JobService } from '../../src/jobs/JobService.js';
 import type { JobTrackerClient } from '../../src/trackers/TrackerTypes.js';
 import { UserRepository } from '../../src/users/UserRepository.js';
 import type { UserApi } from '../../src/users/UserTypes.js';
+import { createLinkedinLogin } from './create-linkedin-login.js';
 import { createTrackerService } from './create-trackers.js';
 
 const noSpend = { tokens: { input: 0, cacheRead: 0, output: 0 }, costMicros: 0 };
@@ -106,6 +107,8 @@ export type ApplyDependencies = Readonly<{
   clock: Clock;
   /** Checks the job page before an agent run; without it every page goes to the agent. */
   pageProbe?: JobPageProbe;
+  /** Checks the LinkedIn login before LinkedIn jobs; without it they all go to the agent. */
+  linkedin?: LinkedinGate;
 }>;
 
 /** The production probe: 15 s per page, at least 2 s between pages (LinkedIn answers 429 to a quick series). */
@@ -115,13 +118,15 @@ export function jobPageProbe(): JobPageProbe {
 
 export function createApplicationService(prisma: PrismaClient, deps: ApplyDependencies): ApplicationService {
   const trackers = createTrackerService(prisma, deps.tracker, deps.jobs, deps.users, deps.clock);
-  return new ApplicationService(new ApplicationRepository(prisma), deps.jobs, trackers, deps.answers, deps.agent, deps.browser, deps.clock, deps.settings, deps.pageProbe);
+  return new ApplicationService(new ApplicationRepository(prisma), deps.jobs, trackers, deps.answers, deps.agent, deps.browser, deps.clock, deps.settings, deps.pageProbe, deps.linkedin);
 }
 
 export type ApplyProcessSettings = Readonly<{
   tracker: JobTrackerConfig | null;
   agentConfig: () => ClaudeAgentConfig;
   apply: ApplyEnvSettings;
+  /** The browser broker, for the LinkedIn login check. */
+  browserSocket: string;
 }>;
 
 /** One ApplicationService on its own Prisma client: the apply CLI and the bot. */
@@ -139,6 +144,7 @@ export function createApplier(databaseUrl: string, settings: ApplyProcessSetting
     settings: applySettings(settings.apply),
     clock,
     pageProbe: jobPageProbe(),
+    linkedin: createLinkedinLogin(settings.browserSocket),
   });
   return {
     applications,

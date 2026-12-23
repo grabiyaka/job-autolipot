@@ -4,12 +4,13 @@ import { createApplicationService } from '../framework/composition/create-applic
 import { AnswerRepository } from '../src/answers/AnswerRepository.js';
 import { AnswerService } from '../src/answers/AnswerService.js';
 import { ApplyAgentError } from '../src/applications/ApplicationContracts.js';
-import type { ApplyAgent, ApplyAgentRequest, ApplyAgentResult, ApplySettings, JobPageProbe } from '../src/applications/ApplicationContracts.js';
+import type { ApplyAgent, ApplyAgentRequest, ApplyAgentResult, ApplySettings, JobPageProbe, LinkedinGate } from '../src/applications/ApplicationContracts.js';
 import { JobRepository } from '../src/jobs/JobRepository.js';
 import { JobService } from '../src/jobs/JobService.js';
+import type { LinkedinLoginStatus } from '../src/searches/SearchTypes.js';
 import { TrackerError } from '../src/trackers/TrackerTypes.js';
 import type {
-  JobTrackerClient, TrackerApplicationInput, TrackerHandoffInput, TrackerHandoffResult, TrackerMarkResult, TrackerRemoveResult, TrackerProfileContext, TrackerToApplyJob, TrackerToApplyPage,
+  JobTrackerClient, TrackerApplicationInput, TrackerHandoffCancelResult, TrackerHandoffInput, TrackerHandoffResult, TrackerMarkResult, TrackerRemoveResult, TrackerProfileContext, TrackerToApplyJob, TrackerToApplyPage,
 } from '../src/trackers/TrackerTypes.js';
 
 /** Fakes for applying: an in-memory Job-Tracker, a scripted agent and a service on the test database. */
@@ -46,6 +47,12 @@ export class FakeApplyTracker implements JobTrackerClient {
     if (!this.toApply.some((item) => item.id === jobId)) return 'not_found';
     this.handoffs = [...this.handoffs.filter((handoff) => handoff.jobId !== jobId), { jobId, input }];
     return 'handed_off';
+  }
+  async cancelHandoff(jobId: string): Promise<TrackerHandoffCancelResult> {
+    if (this.handoffDown) throw new TrackerError('unavailable', 'Job-Tracker недоступен.');
+    if (!this.toApply.some((item) => item.id === jobId)) return 'not_found';
+    this.handoffs = this.handoffs.filter((handoff) => handoff.jobId !== jobId);
+    return 'returned';
   }
   async removeJob(jobId: string): Promise<TrackerRemoveResult> {
     if (this.handoffDown) throw new TrackerError('unavailable', 'Job-Tracker недоступен.');
@@ -108,10 +115,21 @@ export class FakePageProbe implements JobPageProbe {
   }
 }
 
+/** The LinkedIn login: each check takes the next status, the last one stays. */
+export class FakeLinkedin implements LinkedinGate {
+  statuses: LinkedinLoginStatus[] = ['ok'];
+  checks = 0;
+  async check() {
+    this.checks++;
+    const status = this.statuses.length > 1 ? this.statuses.shift()! : this.statuses[0]!;
+    return { status, checkedAt: '2026-12-20T10:00:00.000Z', detail: status === 'unknown' ? 'нет брокера' : '' };
+  }
+}
+
 export const testApplySettings: ApplySettings = { cvPath: '/srv/agent-files/agent-run/files/cv.pdf', maxPerRun: 5, maxMicrosPerDay: 500_000, autoSubmit: false };
 
 export function createTestApplier(prisma: PrismaClient, options: Readonly<{
-  tracker: JobTrackerClient | null; agent: ApplyAgent; lockPath: string; settings?: ApplySettings; now?: () => Date; pageProbe?: JobPageProbe;
+  tracker: JobTrackerClient | null; agent: ApplyAgent; lockPath: string; settings?: ApplySettings; now?: () => Date; pageProbe?: JobPageProbe; linkedin?: LinkedinGate;
 }>) {
   const jobs = new JobService(new JobRepository(prisma));
   const answers = new AnswerService(new AnswerRepository(prisma));
@@ -123,6 +141,7 @@ export function createTestApplier(prisma: PrismaClient, options: Readonly<{
     settings: options.settings ?? testApplySettings,
     clock: { now: options.now ?? (() => new Date()) },
     ...(options.pageProbe ? { pageProbe: options.pageProbe } : {}),
+    ...(options.linkedin ? { linkedin: options.linkedin } : {}),
   });
   return { applications, jobs, answers };
 }

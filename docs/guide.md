@@ -480,6 +480,7 @@ sudo: `systemctl --user restart|status job-autopilot-bot`, логи — `journal
 | `/search @indeed node.js \| Ireland \| +node \| -java` | поиск через агента: `@indeed`, `@djinni`, `@remoteok`, `@wellfound`, `@https://…`; собирает `/hunt` |
 | `/queued` | 10 лучших отобранных: оценка, название, компания, ссылка |
 | `/answers` · `/answer <вопрос> = <ответ>` | банк ответов: посмотреть, добавить |
+| `/login` | проверить вход в LinkedIn в браузере агента; нет входа — войти с телефона ([подробно](telegram.md#вход-в-linkedin-)) |
 | `/apply` (`/run apply`) · `/pending` | заполнить формы из To Apply (стоп перед Submit), формы с ✅ / ❌ и вопросы агента ([подача](#подача--npm-run-apply)) |
 
 Флаги к `/run` и `/schedule` пишутся после команды как `ключ=значение`: `limit=N` и `threshold=N`
@@ -509,7 +510,8 @@ iCIMS, Taleo) агент не трогает: вакансия становит�
    Лимиты: `APPLY_MAX_PER_RUN=5`, `APPLY_MAX_USD_PER_DAY=0.5`.
 2. Миграция базы: `npm run db:migrate`.
 3. В LinkedIn должен быть вход в agent Chromium, а нужный email — среди адресов аккаунта
-   (иначе агент оставит предзаполненный и скажет об этом).
+   (иначе агент оставит предзаполненный и скажет об этом). Без входа вакансии LinkedIn не заполняются и ждут в To Apply;
+   бот предупредит, войти можно с телефона ([вход в LinkedIn](telegram.md#вход-в-linkedin-)).
 4. Банк ответов заполнен ([выше](#банк-ответов--npm-run-answers)).
 
 ```bash
@@ -520,6 +522,7 @@ npm run apply -- --user <email> --submit <applicationId>   # отправить;
 npm run apply -- --user <email> --reject <applicationId>   # отказаться
 npm run apply -- --user <email> --manual-applied <applicationId>   # «подал сам» по ссылке; в JT станет APPLIED
 npm run apply -- --user <email> --answer <questionId> "<ответ>"   # ответ → банк, вакансия снова в очереди
+npm run apply -- --user <email> --requeue-login --dry-run  # что ушло в «подать вручную» без входа в LinkedIn; без --dry-run — вернуть
 ```
 
 Что бывает с вакансией после заполнения:
@@ -575,7 +578,8 @@ npm run apply -- --user <email> --answer <questionId> "<ответ>"   # отв�
 | `DATABASE_URL не задан` | нет `.env`: `npm run setup` в корне |
 | `Активный пользователь … не найден` | `npm run user:create -- --email … --name …`; проверь email (одна `@`) |
 | `BrowserUnavailableError: browser broker is not running` | не запущен agent Chromium/брокер: `systemctl status agent-browser-broker agent-chromium` |
-| `LinkedIn требует вход или проверку (/login …)` | сессия LinkedIn истекла или капча: войди через noVNC, повтори |
+| `LinkedIn требует вход или проверку (/login …)`, `в браузере агента нет входа в LinkedIn` | сессия LinkedIn истекла или капча: `/login` в боте → «🖥 Открыть браузер» (или noVNC), войди, «✅ Я вошёл» |
+| `вход в LinkedIn проверить не удалось` | брокер недоступен или страница непонятная: `npm run browser:check`, затем `/login` |
 | `BrowserBlockedError: blocked by browser policy` | URL не в allow-list брокера (сейчас разрешены только `linkedin.com` и `example.com`) |
 | `page changed while reading …` | вкладку увёл кто-то другой (Telegram-бот local-agent) — не давай ему задач с браузером во время сбора |
 | `карточек 7` вместо 25 на странице | LinkedIn не догрузил выдачу за 8 шагов прокрутки; недобранное попадёт в следующий прогон |

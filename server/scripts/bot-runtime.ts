@@ -1,8 +1,9 @@
 import type { BrowserLock } from '../plugins/browser-lock.js';
+import type { LinkedinAlertStore } from '../plugins/linkedin-alert-store.js';
 import type { RemoteBrowserEnd, RemoteBrowserPort, RemoteBrowserSession } from '../plugins/remote-browser.js';
 import { BrowserBusyError } from '../plugins/browser-lock.js';
 import { escapeHtml } from '../plugins/telegram.js';
-import type { TelegramClient, TelegramUpdate } from '../plugins/telegram.js';
+import type { InlineKeyboard, TelegramClient, TelegramUpdate } from '../plugins/telegram.js';
 import { ApplicationError } from '../framework/core/errors.js';
 import type { Actor } from '../framework/core/actor.js';
 import type { AnswerApi, Answer } from '../src/answers/AnswerTypes.js';
@@ -13,14 +14,15 @@ import type { MissedRun, PipelineTask, Schedule, ScheduleService, TaskOptions, T
 import type { ScoringLine } from '../src/scoring/ScoringService.js';
 import { agentSourceId } from '../src/searches/AgentSites.js';
 import type { SearchService } from '../src/searches/SearchService.js';
-import type { Logger } from '../src/searches/SearchTypes.js';
+import type { LinkedinLoginApi, Logger } from '../src/searches/SearchTypes.js';
 import {
   answersText, applyReportLines, browserLabel, browserOpenedMessage, helpText, manualMessage, menuCommands, minutesAgo, progressText, questionMessage, readyMessage, submitLabel, submitResultText, submittedMessage, parseCallback, parseCommand, queuedText, scheduleLine, scheduleSaved, schedulesMessage, searchesMessage,
   searchLine, statusText,
 } from './bot-commands.js';
-import type { ApplicationAction, BotCommand, TaskProgress } from './bot-commands.js';
+import type { ApplicationAction, BotCommand, LinkedinAction, TaskProgress } from './bot-commands.js';
 import { WaitingQueue, waitingLabel } from './bot-queue.js';
 import type { RefillItem, WaitingItem } from './bot-queue.js';
+import { linkedinBrowserKey, linkedinBrowserMessage, linkedinLoginUrl, linkedinStatusLine, LinkedinWatch } from './bot-linkedin.js';
 import { cycleSummaryLines, huntSummaryLines, queuedCount, scoringProblems, scoringSummaryLines, searchReportLines } from './pipeline-cli.js';
 import type { CycleScore, CycleStage, StopWording } from './pipeline-cli.js';
 import { collectJobs, runCycle, runHunt, scoreOwners } from './pipeline-tasks.js';
@@ -62,9 +64,13 @@ export type BotServices = Readonly<{
   /** Applying: fill runs as the `apply` task, ✅ / ❌ buttons and replies to the agent's questions. */
   applications: Pick<ApplicationApi,
     'fillNext' | 'submit' | 'markManualApplied' | 'reject' | 'answerQuestion' | 'pending' | 'setQuestionMessage' | 'findQuestionByMessage'
-    | 'awaitingRefill' | 'dropRefill' | 'restoreRefill'>;
+    | 'awaitingRefill' | 'dropRefill' | 'restoreRefill' | 'requeueLoginManual'>;
   /** The agent's Chromium from the phone for a `manual` job (REMOTE_BROWSER_PUBLIC_URL); null — not set up. */
   remoteBrowser?: RemoteBrowserPort | null;
+  /** The LinkedIn login of the agent Chromium, shared with applying and collecting; `latest()` is its last known state. */
+  linkedin?: LinkedinLoginApi;
+  /** What the owner was last told about it; needed with `linkedin`. */
+  linkedinAlerts?: LinkedinAlertStore;
 }>;
 
 // ── One task at a time ──
@@ -266,7 +272,8 @@ export class TaskRunner {
       const failed = report.lines.some((line) => line.status === 'failed') || report.resent.some((item) => !item.ok);
       return {
         status: signal.aborted ? 'aborted' : 'ok', lines: applyReportLines(report), queued: 0,
-        problems: failed || report.stopped === 'budget',
+        // A lost login has its own warning; an unknown one has none, so a quiet scheduled run reports it.
+        problems: failed || report.stopped === 'budget' || report.heldLinkedin?.login === 'unknown',
         apply: { ready: report.ready, questions: report.questions, manual: report.manual, submitted: report.submitted },
       };
     }
@@ -502,7 +509,8 @@ type BrowserCloseReason = RemoteBrowserEnd | 'closed' | 'stop' | 'ready' | 'fail
 
 /** The open remote browser session: one at a time, holding the runner's slot and the browser lock. */
 type OpenBrowser = {
-  applicationId: string;
+  /** The attempt it was opened for, or linkedinBrowserKey. */
+  key: string;
   label: string;
   session: RemoteBrowserSession | null;
   lock: BrowserLock;
@@ -510,11 +518,16 @@ type OpenBrowser = {
   closing: Promise<void> | null;
 };
 
+/** What the remote browser opens, and the message that gives the owner its page. */
+type BrowserTarget = Readonly<{ url: string; message(link: string): Readonly<{ text: string; keyboard?: InlineKeyboard }> }>;
+
 export class TelegramBot {
   readonly runner: TaskRunner;
   readonly scheduler: Scheduler;
   /** Refills after answers and scheduled runs that wait for the runner (docs/telegram.md). */
   readonly queue: WaitingQueue;
+  /** Watches the LinkedIn login; null when the bot was built without it. */
+  readonly linkedin: LinkedinWatch | null;
   private offset = 0;
   private tasks = new Set<Promise<void>>();
   private browser: OpenBrowser | null = null;
@@ -548,6 +561,15 @@ export class TelegramBot {
       out: runtime.out,
     });
     this.runner.onIdle = () => this.queue.next();
+    this.linkedin = services.linkedin && services.linkedinAlerts ? new LinkedinWatch({
+      login: services.linkedin, store: services.linkedinAlerts, runner: this.runner,
+      lockBrowser: (task) => services.pipeline.lockBrowser(task),
+      requeue: (dryRun) => services.applications.requeueLoginManual(owner.id, { dryRun }),
+      nextRunAt: () => this.scheduler.nextAt,
+      send: async (message) => { await telegram.sendMessage(settings.chatId, message.text, message.keyboard ? { keyboard: message.keyboard } : {}); },
+      track: (work) => this.track(work),
+      now: runtime.now, timer: runtime.timer, out: runtime.out,
+    }) : null;
   }
 
   // ── Waiting queue ──
@@ -690,6 +712,7 @@ export class TelegramBot {
         return this.say(statusText({
           ...summary, current: this.runner.progressText(), runs: await schedules.recentRuns(this.owner, 5),
           schedules: await schedules.list(this.owner), timezone: this.settings.timezone,
+          ...(this.services.linkedin ? { linkedin: linkedinStatusLine(this.services.linkedin.latest(), this.settings.timezone) } : {}),
         }) + queue);
       }
       case 'run': {
@@ -753,6 +776,10 @@ export class TelegramBot {
         }
         return this.sendApply(pending);
       }
+      case 'login':
+        if (!this.linkedin) return this.say('Проверка входа в LinkedIn не подключена.');
+        this.linkedin.checkForOwner();
+        return;
       case 'answer': {
         const saved = await answers.upsert(this.owner.id, command.question, command.answer, 'telegram');
         return this.say(`Записано в банк ответов:\n• ${escapeHtml(saved.question)}\n  → ${escapeHtml(saved.answer)}`);
@@ -765,6 +792,7 @@ export class TelegramBot {
     if (!action) { await this.telegram.answerCallbackQuery(id, 'Кнопка устарела.'); return; }
     const { schedules, searches } = this.services;
     if (action.kind === 'application') return this.applicationButton(id, messageId, action.action, action.id);
+    if (action.kind === 'linkedin') return this.linkedinButton(id, action.action);
     if (action.kind === 'schedule') {
       if (action.action === 'delete') await schedules.remove(this.owner, action.id);
       else await schedules.setEnabledById(this.owner, action.id, action.action === 'on');
@@ -835,14 +863,9 @@ export class TelegramBot {
    */
   private async applicationButton(callbackId: string, messageId: number, action: ApplicationAction, applicationId: string): Promise<void> {
     const { applications } = this.services;
-    if (action === 'openBrowser') return this.openBrowser(callbackId, applicationId);
+    if (action === 'openBrowser') return this.openBrowser(callbackId, applicationId, () => this.attemptTarget(applicationId));
     if (action === 'accountReady') return this.accountReady(callbackId, applicationId);
-    if (action === 'closeBrowser') {
-      if (!this.browser) { await this.telegram.answerCallbackQuery(callbackId, 'Браузер уже закрыт.'); return; }
-      await this.telegram.answerCallbackQuery(callbackId, 'Закрываю…');
-      await this.closeBrowser('closed');
-      return;
-    }
+    if (action === 'closeBrowser') return this.closeBrowserButton(callbackId);
     if (action === 'reject') {
       const rejected = await applications.reject(this.owner.id, applicationId);
       await this.telegram.editMessageText(this.settings.chatId, messageId,
@@ -969,14 +992,44 @@ export class TelegramBot {
     this.tasks.add(tracked);
   }
 
+  // ── LinkedIn login ──
+
+  /** Buttons of the login messages: sign in through the remote browser, check again, return the lost jobs. */
+  private async linkedinButton(callbackId: string, action: LinkedinAction): Promise<void> {
+    if (action === 'closeBrowser') return this.closeBrowserButton(callbackId);
+    if (!this.linkedin) { await this.telegram.answerCallbackQuery(callbackId, 'Проверка входа в LinkedIn не подключена.'); return; }
+    if (action === 'requeue') {
+      await this.telegram.answerCallbackQuery(callbackId, 'Возвращаю…');
+      this.linkedin.requeueForOwner();
+      return;
+    }
+    if (action === 'openBrowser') {
+      return this.openBrowser(callbackId, linkedinBrowserKey, async () => ({
+        url: linkedinLoginUrl, message: (link) => linkedinBrowserMessage(link, remoteBrowserIdleMinutes),
+      }));
+    }
+    // The slot the browser frees is for the check, not for what waits in the queue.
+    const resume = this.queue.pause();
+    try { await this.checkSignedIn(callbackId, this.linkedin); } finally { resume(); }
+  }
+
+  private async checkSignedIn(callbackId: string, linkedin: LinkedinWatch): Promise<void> {
+    if (this.browser && !await this.closeForReady(callbackId, linkedinBrowserKey)) return;
+    const busy = this.runner.busyText();
+    if (busy) { await this.telegram.answerCallbackQuery(callbackId, `${busy}. Нажмите позже.`.slice(0, 190)); return; }
+    await this.telegram.answerCallbackQuery(callbackId, 'Проверяю…');
+    linkedin.checkForOwner();
+  }
+
   // ── Remote browser ──
 
   /**
-   * «🖥 Открыть браузер» on a `manual` job: the runner's slot and the browser lock are taken for the whole
-   * session (no task, schedule or CLI run touches the browser meanwhile), the job's form opens in the agent's
-   * Chromium with phone emulation, and the owner gets the page as a Mini App.
+   * «🖥 Открыть браузер» on a `manual` job or for the LinkedIn login: the runner's slot and the browser lock are
+   * taken for the whole session (no task, schedule or CLI run touches the browser meanwhile), the page of `find`
+   * opens in the agent's Chromium with phone emulation, and the owner gets it as a Mini App. `find` answers a
+   * string when there is nothing to open any more.
    */
-  private async openBrowser(callbackId: string, applicationId: string): Promise<void> {
+  private async openBrowser(callbackId: string, key: string, find: () => Promise<BrowserTarget | string>): Promise<void> {
     const port = this.services.remoteBrowser;
     if (!port) { await this.telegram.answerCallbackQuery(callbackId, 'Браузер не настроен: REMOTE_BROWSER_PUBLIC_URL в .env.'); return; }
     if (this.browser) {
@@ -985,9 +1038,9 @@ export class TelegramBot {
     }
     const busy = this.runner.busyText();
     if (busy) { await this.telegram.answerCallbackQuery(callbackId, `${busy}. Нажмите позже.`.slice(0, 190)); return; }
-    const attempt = (await this.services.applications.pending(this.owner.id)).manual.find((item) => item.id === applicationId);
-    if (!attempt) { await this.telegram.answerCallbackQuery(callbackId, 'Вакансия уже не ждёт подачи вручную.'); return; }
-    const url = attempt.applyUrl ?? attempt.url;
+    const target = await find();
+    if (typeof target === 'string') { await this.telegram.answerCallbackQuery(callbackId, target); return; }
+    const { url } = target;
     const label = browserLabel(url);
     const hold = this.runner.hold(label);
     if (!hold) { await this.telegram.answerCallbackQuery(callbackId, `${this.runner.busyText() ?? 'занято'}. Нажмите позже.`.slice(0, 190)); return; }
@@ -1003,7 +1056,7 @@ export class TelegramBot {
       return;
     }
     await this.telegram.answerCallbackQuery(callbackId, 'Открываю браузер…');
-    const browser: OpenBrowser = { applicationId, label, session: null, lock, release: hold.release, closing: null };
+    const browser: OpenBrowser = { key, label, session: null, lock, release: hold.release, closing: null };
     this.browser = browser;
     // /stop and shutdown abort the slot: the session closes like «✖️ Закрыть».
     hold.signal.addEventListener('abort', () => { this.track(this.closeBrowser('stop', browser)); }, { once: true });
@@ -1020,8 +1073,33 @@ export class TelegramBot {
     // Closed while it was opening (/stop): the session goes too.
     if (browser.closing) { await session.close(); return; }
     browser.session = session;
-    const message = browserOpenedMessage(applicationId, url, session.link, remoteBrowserIdleMinutes);
-    await this.telegram.sendMessage(this.settings.chatId, message.text, { keyboard: message.keyboard });
+    const message = target.message(session.link);
+    await this.telegram.sendMessage(this.settings.chatId, message.text, message.keyboard ? { keyboard: message.keyboard } : {});
+  }
+
+  /** The form of a `manual` attempt, for openBrowser. */
+  private async attemptTarget(applicationId: string): Promise<BrowserTarget | string> {
+    const attempt = (await this.services.applications.pending(this.owner.id)).manual.find((item) => item.id === applicationId);
+    if (!attempt) return 'Вакансия уже не ждёт подачи вручную.';
+    const url = attempt.applyUrl ?? attempt.url;
+    return { url, message: (link) => browserOpenedMessage(applicationId, url, link, remoteBrowserIdleMinutes) };
+  }
+
+  private async closeBrowserButton(callbackId: string): Promise<void> {
+    if (!this.browser) { await this.telegram.answerCallbackQuery(callbackId, 'Браузер уже закрыт.'); return; }
+    await this.telegram.answerCallbackQuery(callbackId, 'Закрываю…');
+    await this.closeBrowser('closed');
+  }
+
+  /** The owner is done in the browser opened for `key`: closes it. False (and answered) when it is open for something else. */
+  private async closeForReady(callbackId: string, key: string): Promise<boolean> {
+    if (this.browser && this.browser.key !== key) {
+      const whose = this.browser.key === linkedinBrowserKey ? 'для входа в LinkedIn' : `другой вакансии: ${this.browser.label}`;
+      await this.telegram.answerCallbackQuery(callbackId, `Открыт браузер ${whose}. Сначала «✖️ Закрыть».`.slice(0, 190));
+      return false;
+    }
+    await this.closeBrowser('ready');
+    return true;
   }
 
   /**
@@ -1057,11 +1135,7 @@ export class TelegramBot {
   }
 
   private async fillSignedIn(callbackId: string, applicationId: string): Promise<void> {
-    if (this.browser && this.browser.applicationId !== applicationId) {
-      await this.telegram.answerCallbackQuery(callbackId, `Открыт браузер другой вакансии: ${this.browser.label}. Сначала «✖️ Закрыть».`.slice(0, 190));
-      return;
-    }
-    if (this.browser) await this.closeBrowser('ready');
+    if (this.browser && !await this.closeForReady(callbackId, applicationId)) return;
     const busy = this.runner.busyText();
     if (busy) { await this.telegram.answerCallbackQuery(callbackId, `${busy}. Нажмите позже.`.slice(0, 190)); return; }
     const attempt = (await this.services.applications.pending(this.owner.id)).manual.find((item) => item.id === applicationId);

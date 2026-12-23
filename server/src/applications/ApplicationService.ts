@@ -5,19 +5,19 @@ import type { AnswerApi } from '../answers/AnswerTypes.js';
 import type { JobPipelineApi, PipelineJob } from '../jobs/JobTypes.js';
 import { TrackerError } from '../trackers/TrackerTypes.js';
 import type { TrackerApi, TrackerApplyApi, TrackerProfile } from '../trackers/TrackerTypes.js';
-import { ApplyAgentError, noPageProbe } from './ApplicationContracts.js';
-import type { ApplyAgent, ApplyAgentResult, ApplyBrowser, ApplySettings, JobPageProbe } from './ApplicationContracts.js';
+import { ApplyAgentError, noLinkedinGate, noPageProbe } from './ApplicationContracts.js';
+import type { ApplyAgent, ApplyAgentResult, ApplyBrowser, ApplySettings, JobPageProbe, LinkedinGate } from './ApplicationContracts.js';
 import type { ApplicationRepository } from './ApplicationRepository.js';
 import {
   appliedByHandNote, applyStartUrl, attemptKind, budgetDayStart, buildApplyPrompt, buildSubmitFreshPrompt, buildSubmitPrompt,
-  decideByOutcome, fillOutcomes, fillSchema, httpsPageUrl, maybeSubmitted, notHttpsNote, parseAgentAnswer, questionTexts, rejectedByHandNote,
-  requireHttpsForm, submitFreshOutcomes, unconfirmedNote, webPageUrl,
+  decideByOutcome, fillOutcomes, fillSchema, httpsPageUrl, isLinkedinJobPage, linkedinHoldReason, maybeSubmitted, notHttpsNote, onLinkedin, parseAgentAnswer, questionTexts, rejectedByHandNote,
+  requireHttpsForm, saysLinkedinSignedOut, signedOutRequeueNote, submitFreshOutcomes, unconfirmedNote, webPageUrl,
   submitFreshSchema, submitOutcomes, submitSchema, trackerChannel, trackerChannels, trackerNote, usd, withinBudget,
 } from './ApplicationRules.js';
 import type { AgentAnswer, FillOutcome, SubmitFreshOutcome } from './ApplicationRules.js';
 import type {
   AnswerReport, ApplicationApi, ApplicationDetails, ApplicationStatus, ApplicationView, AwaitedQuestion, FillLine, FillOptions, FillReport, FillStop,
-  PendingView, QuestionView, RefillJob, SubmitReport, SubmittedView, TrackerMarkOutcome, TrackerResend,
+  HeldLinkedin, LoginRequeueLine, PendingView, QuestionView, RefillJob, SubmitReport, SubmittedView, TrackerMarkOutcome, TrackerResend,
 } from './ApplicationTypes.js';
 
 export { applicationKinds, applicationStatuses, questionStatuses } from './ApplicationTypes.js';
@@ -66,6 +66,7 @@ export class ApplicationService implements ApplicationApi {
     private readonly clock: Clock,
     private readonly settings: ApplySettings,
     private readonly pageProbe: JobPageProbe = noPageProbe,
+    private readonly linkedin: LinkedinGate = noLinkedinGate,
   ) {}
 
   // ── Owner's actions over HTTP ──
@@ -116,9 +117,32 @@ export class ApplicationService implements ApplicationApi {
     let stopped: FillStop = 'end';
     let runs = 0;
     let profile: TrackerProfile | null = null;
+    let heldLinkedin: HeldLinkedin | undefined;
     try {
       const candidates = options.jobId ? [await this.namedJob(ownerId, options.jobId)] : await this.toApplyJobs(ownerId);
-      for (const job of candidates) {
+      // «Аккаунт готов»: the agent starts on the form of the last `manual` attempt, where the owner has signed in.
+      const signedInForm = options.accountReady ? await this.manualForm(ownerId, candidates[0]!.id) : null;
+      const needsLinkedin = (job: PipelineJob) => onLinkedin(signedInForm ?? job.url);
+      let queue = candidates;
+      // Without a login LinkedIn jobs are not given to the agent: no attempt, no cost, they stay queued and in To Apply.
+      const hold = (login: HeldLinkedin['login'], detail: string) => {
+        const count = queue.filter(needsLinkedin).length;
+        queue = queue.filter((job) => !needsLinkedin(job));
+        if (count) heldLinkedin = { count, login, detail };
+      };
+      if (queue.some(needsLinkedin)) {
+        const { status, detail } = await this.linkedin.check(options.signal);
+        if (status !== 'ok' && !options.signal?.aborted) {
+          if (options.jobId) {
+            throw new ApplicationError(status === 'signed_out' ? 'LINKEDIN_SIGNED_OUT' : 'LINKEDIN_LOGIN_UNKNOWN',
+              `Вакансия LinkedIn не отдана агенту: ${linkedinHoldReason(status, detail)}.`, status === 'signed_out' ? 409 : 503);
+          }
+          hold(status, detail);
+        }
+      }
+      while (queue.length) {
+        const job = queue[0]!;
+        queue = queue.slice(1);
         if (options.signal?.aborted) { stopped = 'aborted'; break; }
         // LinkedIn and external job pages both go to the agent; it takes https only, the rest is the owner's.
         if (!applyStartUrl(job.url)) {
@@ -137,14 +161,13 @@ export class ApplicationService implements ApplicationApi {
         if (!withinBudget(await this.spentToday(ownerId), this.settings.maxMicrosPerDay)) { stopped = 'budget'; break; }
         profile ??= await this.tracker.profile(ownerId);
         runs++;
-        // «Аккаунт готов»: the agent starts on the form of the last `manual` attempt, where the owner has signed in.
-        const signedInForm = options.accountReady ? await this.manualForm(ownerId, job.id) : null;
         const attempt = await this.fillOne(ownerId, agent, job, profile.markdown, cvPath, options.signal, signedInForm);
         lines.push(attempt.line);
         if (attempt.ready) ready.push(attempt.ready);
         if (attempt.manual) manual.push(attempt.manual);
         if (attempt.submitted) submitted.push(attempt.submitted);
         questions.push(...attempt.questions);
+        if (attempt.signedOut) hold('signed_out', '');
         if (attempt.aborted) { stopped = 'aborted'; break; }
       }
     } finally {
@@ -152,6 +175,7 @@ export class ApplicationService implements ApplicationApi {
     }
     return {
       lines, stopped, spentTodayMicros: await this.spentToday(ownerId), budgetMicros: this.settings.maxMicrosPerDay, resent, ready, questions, manual, submitted,
+      ...(heldLinkedin ? { heldLinkedin } : {}),
     };
   }
 
@@ -191,6 +215,8 @@ export class ApplicationService implements ApplicationApi {
     signedInForm: string | null = null,
   ): Promise<{
     line: FillLine; ready: ApplicationView | null; manual: ApplicationView | null; submitted: SubmittedView | null; questions: QuestionView[]; aborted: boolean;
+    /** LinkedIn turned out to be signed out. */
+    signedOut: boolean;
   }> {
     await this.applications.markQuestionsUsed(ownerId, job.id);
     await this.toApplying(ownerId, job);
@@ -233,7 +259,7 @@ export class ApplicationService implements ApplicationApi {
       if (!requeue) await this.handOff(ownerId, job.id, note, null);
       if (failure?.details.unavailable) throw new ApplicationError('AGENT_UNAVAILABLE', failure.message, 503);
       if (!failure && !aborted) throw error;
-      return { line: line('failed', note, failure?.spend.costMicros ?? 0), ready: null, manual: null, submitted: null, questions: [], aborted };
+      return { line: line('failed', note, failure?.spend.costMicros ?? 0), ready: null, manual: null, submitted: null, questions: [], aborted, signedOut: false };
     }
 
     const answer = parseAgentAnswer<FillOutcome | SubmitFreshOutcome>(result.output, auto ? submitFreshOutcomes : fillOutcomes);
@@ -247,6 +273,13 @@ export class ApplicationService implements ApplicationApi {
       // The send click went through, but the agent did not confirm it: the owner checks, nothing is filled again.
       decision = { application: 'failed', job: 'failed', note: unconfirmedNote(applyUrl, decision.note) };
     }
+    // LinkedIn may have dropped the session during the run. The check runs only for `manual`: by here a send click that
+    // went through has made the attempt `failed`, so nothing that may have been sent is queued again.
+    const signedOut = decision.application === 'manual' && onLinkedin(startUrl) && (await this.linkedin.check(signal)).status === 'signed_out';
+    // A `manual` on another site (Workday…) stays the owner's: the login is not what stopped it.
+    if (signedOut && answer?.outcome === 'manual' && onLinkedin(applyUrl)) {
+      decision = { application: 'failed', job: 'queued', note: `${signedOutRequeueNote}; ${decision.note}` };
+    }
     const sent = decision.application === 'submitted';
     await this.applications.finish(ownerId, attempt.id, ['running'], {
       status: decision.application, note: decision.note, finishedAt: this.clock.now(), sessionId: result.sessionId,
@@ -256,7 +289,7 @@ export class ApplicationService implements ApplicationApi {
         screenshots: result.screenshots,
       }),
     });
-    if (decision.job) await this.jobs.recordApplyStatus(ownerId, job.id, decision.job, decision.note);
+    if (decision.job) await this.jobs.recordApplyStatus(ownerId, job.id, decision.job, decision.job === 'queued' ? undefined : decision.note);
     // Closed on the job board: deleted from To Apply. Anything else the agent cannot apply to goes to the owner with the reason.
     if (answer?.outcome === 'closed') await this.removeFromTracker(ownerId, job.id);
     else if (decision.job === 'manual' || decision.job === 'failed' || answer?.outcome === 'not_eligible') {
@@ -281,6 +314,7 @@ export class ApplicationService implements ApplicationApi {
       submitted,
       questions,
       aborted: false,
+      signedOut,
     };
   }
 
@@ -555,6 +589,45 @@ export class ApplicationService implements ApplicationApi {
       if (marked) resent.push({ applicationId: attempt.id, title: attempt.jobTitle, result: marked.message, ok: !['conflict', 'unavailable', 'not_linked'].includes(marked.outcome) });
     }
     return resent;
+  }
+
+  // ── Jobs lost to a missing LinkedIn login ──
+
+  async requeueLoginManual(ownerId: string, options: Readonly<{ dryRun?: boolean }> = {}): Promise<LoginRequeueLine[]> {
+    const lines: LoginRequeueLine[] = [];
+    // One refusal that is not about the job (JT is down, the token is refused) ends the calls to JT.
+    let trackerDown: string | null = null;
+    for (const attempt of await this.loginManualAttempts(ownerId)) {
+      const line = (outcome: LoginRequeueLine['outcome'], text: string | null = null): LoginRequeueLine => ({
+        jobId: attempt.jobId, title: attempt.jobTitle, company: attempt.company, outcome, note: attempt.note ?? '', message: text,
+      });
+      if (options.dryRun) { lines.push(line('matched')); continue; }
+      if (trackerDown) { lines.push(line('failed', trackerDown)); continue; }
+      try {
+        // JT first: a job queued only here would never be seen in To Apply.
+        if (attempt.trackerId && await this.tracker.cancelHandoff(ownerId, attempt.trackerId) === 'not_found') {
+          lines.push(line('not_in_tracker', 'в Job-Tracker её уже нет (404), осталась «подать вручную»'));
+          continue;
+        }
+        await this.jobs.recordApplyStatus(ownerId, attempt.jobId, 'queued');
+        lines.push(line('returned'));
+      } catch (error) {
+        if (!(error instanceof TrackerError) && !(error instanceof ApplicationError)) throw error;
+        if (error instanceof TrackerError ? error.kind !== 'rejected' : error.code.startsWith('TRACKER_')) trackerDown = error.message;
+        lines.push(line('failed', error.message));
+      }
+    }
+    return lines;
+  }
+
+  /** The latest attempts of `manual` LinkedIn jobs that stopped on LinkedIn itself with a note about the missing login. */
+  private async loginManualAttempts(ownerId: string): Promise<StoredApplication[]> {
+    const latest = new Map<string, StoredApplication>();
+    for (const attempt of await this.applications.list(ownerId)) {
+      if (!latest.has(attempt.jobId)) latest.set(attempt.jobId, attempt);
+    }
+    return [...latest.values()].filter((attempt) => attempt.jobStatus === 'manual' && attempt.status === 'manual'
+      && isLinkedinJobPage(attempt.url) && onLinkedin(attempt.applyUrl ?? attempt.url) && saysLinkedinSignedOut(attempt.note));
   }
 
   // ── ❌ and questions ──

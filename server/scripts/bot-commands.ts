@@ -1,7 +1,7 @@
 import { escapeHtml } from '../plugins/telegram.js';
 import type { InlineKeyboard } from '../plugins/telegram.js';
 import type { Answer } from '../src/answers/AnswerTypes.js';
-import { usd } from '../src/applications/ApplicationRules.js';
+import { heldLinkedinLine, usd } from '../src/applications/ApplicationRules.js';
 import type { ApplicationView, FillReport, QuestionView, SubmitReport, SubmittedView } from '../src/applications/ApplicationTypes.js';
 import type { JobStatus, PipelineJob } from '../src/jobs/JobTypes.js';
 import { isPipelineTask, pipelineTasks } from '../src/schedules/ScheduleService.js';
@@ -31,6 +31,8 @@ export type BotCommand =
   | Readonly<{ kind: 'queued' }>
   | Readonly<{ kind: 'answers' }>
   | Readonly<{ kind: 'pending' }>
+  /** Check the LinkedIn login of the agent Chromium now. */
+  | Readonly<{ kind: 'login' }>
   | Readonly<{ kind: 'answer'; question: string; answer: string }>
   | Readonly<{ kind: 'invalid'; message: string }>;
 
@@ -139,6 +141,8 @@ export function parseCommand(text: string): BotCommand | null {
       return { kind: 'answers' };
     case 'pending':
       return { kind: 'pending' };
+    case 'login':
+      return { kind: 'login' };
     case 'collect':
     case 'score':
     case 'cycle':
@@ -186,7 +190,8 @@ export function parseCommand(text: string): BotCommand | null {
 export type BotCallback =
   | Readonly<{ kind: 'schedule'; action: 'on' | 'off' | 'delete'; id: string }>
   | Readonly<{ kind: 'search'; action: 'on' | 'off' | 'delete'; id: string }>
-  | Readonly<{ kind: 'application'; action: ApplicationAction; id: string }>;
+  | Readonly<{ kind: 'application'; action: ApplicationAction; id: string }>
+  | Readonly<{ kind: 'linkedin'; action: LinkedinAction }>;
 
 /**
  * ✅ send (ready), ❌ give up (ready or manual), «✅ подал сам» (manual); the remote browser of a manual job:
@@ -197,10 +202,16 @@ const applicationActions: Record<string, ApplicationAction> = {
   ok: 'submit', no: 'reject', me: 'appliedByHand', br: 'openBrowser', acc: 'accountReady', bx: 'closeBrowser',
 };
 
+/** The LinkedIn login: open the remote browser on it, «✅ Я вошёл» (check again), «✖️ Закрыть», «↩️ Вернуть в To Apply». */
+export type LinkedinAction = 'openBrowser' | 'signedIn' | 'closeBrowser' | 'requeue';
+const linkedinActions: Record<string, LinkedinAction> = { br: 'openBrowser', in: 'signedIn', bx: 'closeBrowser', rq: 'requeue' };
+
 /** Callback data must fit 64 bytes: a short prefix and a UUID. */
 export function parseCallback(data: string | undefined): BotCallback | null {
   const application = data?.match(/^a:(ok|no|me|br|acc|bx):([\w-]{1,48})$/);
   if (application) return { kind: 'application', action: applicationActions[application[1]!]!, id: application[2]! };
+  const linkedin = data?.match(/^l:(br|in|bx|rq)$/);
+  if (linkedin) return { kind: 'linkedin', action: linkedinActions[linkedin[1]!]! };
   const match = data?.match(/^([sq]):(on|off|del):([\w-]{1,48})$/);
   if (!match) return null;
   const [, kind, action, id] = match as unknown as [string, 's' | 'q', 'on' | 'off' | 'del', string];
@@ -223,6 +234,7 @@ export const menuCommands: ReadonlyArray<Readonly<{ command: string; description
   { command: 'apply', description: 'Заполнить формы из To Apply (отправка после ✅)' },
   { command: 'stop', description: 'Остановить текущую задачу' },
   { command: 'pending', description: 'Ждут ✅, подать вручную, вопросы агента' },
+  { command: 'login', description: 'Проверить вход в LinkedIn в браузере агента' },
   { command: 'queued', description: '10 лучших отобранных вакансий' },
   { command: 'searches', description: 'Сохранённые поиски (вкл/выкл, удалить)' },
   { command: 'search', description: 'Добавить поиск LinkedIn или @биржи (покажет формат)' },
@@ -260,6 +272,7 @@ export const helpText = [
   '/status — вакансии по статусам, текущая задача, последние запуски, ближайшие по расписанию',
   '/queued — 10 лучших отобранных',
   '/pending — что ждёт ✅, что подать вручную, открытые вопросы агента (кнопки; на вопрос — ответ реплаем)',
+  '/login — проверить вход в LinkedIn; нет входа — кнопка откроет браузер агента, вакансии LinkedIn ждут в To Apply',
   '',
   '<b>Поиски</b>',
   '/searches — сохранённые поиски с кнопками вкл/выкл и 🗑',
@@ -300,6 +313,8 @@ export type StatusData = Readonly<{
   runs: readonly TaskRun[];
   schedules: readonly ScheduleView[];
   timezone: string;
+  /** The line about the LinkedIn login (HTML), when the bot watches it. */
+  linkedin?: string;
 }>;
 
 /** What the running task is doing, collected by the runner from its output. */
@@ -348,6 +363,7 @@ export function statusText(data: StatusData): string {
   return [
     `<b>Вакансии</b>: всего ${data.total}${counts.length ? ` — ${counts.join(', ')}` : ''}`,
     `<b>Сейчас</b>: ${data.current ? escapeHtml(data.current) : 'ничего не выполняется'}`,
+    ...(data.linkedin ? [data.linkedin] : []),
     '<b>Последние запуски</b>:',
     ...(data.runs.length ? data.runs.map((run) => `  ${runLine(run, data.timezone)}`) : ['  пока не было']),
     `<b>По расписанию</b>: ${upcoming.length ? upcoming.join(', ') : 'включённых расписаний нет'}`,
@@ -434,10 +450,11 @@ const applyStops: Record<FillReport['stopped'], string> = {
 /** Report lines of an apply run (plain text, the report escapes them). */
 export function applyReportLines(report: FillReport): string[] {
   const lines = report.resent.map((item) => `Job-Tracker: ${item.title} — ${item.result}`);
-  if (!report.lines.length) lines.push('Подходящих вакансий в To Apply нет.');
+  if (!report.lines.length && !report.heldLinkedin) lines.push('Подходящих вакансий в To Apply нет.');
   for (const line of report.lines) lines.push(`${line.status}: ${line.title} — ${line.company}. ${line.note}`);
   if (report.submitted.length) lines.push(`Отправлено агентом: ${report.submitted.length} — вопросы, ответы и скриншоты ниже.`);
   if (report.manual.length) lines.push(`Подать вручную: ${report.manual.length} — ссылки ниже; подали — «✅ подал сам».`);
+  if (report.heldLinkedin) lines.push(heldLinkedinLine(report.heldLinkedin));
   lines.push(`Итог: ${applyStops[report.stopped]}; сегодня потрачено ${usd(report.spentTodayMicros)} из ${usd(report.budgetMicros)}.`);
   return lines;
 }

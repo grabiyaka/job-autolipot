@@ -1,6 +1,6 @@
 import type { Answer } from '../answers/AnswerTypes.js';
 import type { ApplyJobStatus } from '../jobs/JobTypes.js';
-import type { ApplicationKind, ApplicationStatus, FilledField } from './ApplicationTypes.js';
+import type { ApplicationKind, ApplicationStatus, FilledField, HeldLinkedin } from './ApplicationTypes.js';
 
 /**
  * Pure rules of applying: which jobs the agent may take, the prompt it gets, how its answer is read
@@ -55,6 +55,55 @@ export const appliedByHandNote = 'подано вручную';
 /** A job that is not on LinkedIn is always an external form, whatever the agent says. */
 export function attemptKind(agentKind: ApplicationKind | null, jobUrl: string): ApplicationKind {
   return isLinkedinJobPage(jobUrl) && agentKind !== 'external' ? 'easy_apply' : 'external';
+}
+
+// ── LinkedIn login ──
+
+/** Any page of LinkedIn: working on it needs the session of the agent Chromium. */
+export function onLinkedin(url: string): boolean {
+  const page = webPageUrl(url);
+  if (!page) return false;
+  const { hostname } = new URL(page);
+  return hostname === 'linkedin.com' || hostname.endsWith('.linkedin.com');
+}
+
+/** What the owner reads when LinkedIn jobs are not given to the agent. */
+export function linkedinHoldReason(login: 'signed_out' | 'unknown', detail: string): string {
+  return login === 'signed_out'
+    ? 'в браузере агента нет входа в LinkedIn (войти — /login в боте)'
+    : `вход в LinkedIn проверить не удалось${detail ? ` (${detail})` : ''}`;
+}
+
+/** The line of an apply report (CLI, bot, Job-Tracker): how many LinkedIn jobs were held and why. */
+export function heldLinkedinLine(held: HeldLinkedin): string {
+  return `LinkedIn: отложено вакансий — ${held.count}, остались в To Apply: ${linkedinHoldReason(held.login, held.detail)}.`;
+}
+
+export const signedOutRequeueNote = 'в браузере агента пропал вход в LinkedIn, вакансия вернулась в очередь';
+
+const inBrowser = String.raw`(?:(?:в|на)\s+(?:этом\s+)?(?:браузере|странице)(?:\s+агента)?\s+)?`;
+/**
+ * How the agent says that LinkedIn did not know it. Free text of a model, so only phrases that name LinkedIn
+ * next to the missing session (or LinkedIn's guest page) count; «без входа…» alone also describes other sites.
+ */
+const signedOutPhrases: readonly RegExp[] = [
+  // «не авторизован в LinkedIn», «не вошёл в аккаунт LinkedIn»
+  /не\s*(?:авторизован[а-я]*|залогинен[а-я]*|вош[её]л|выполнен\s+вход)\s+(?:в|на)\s+(?:аккаунт\s+)?LinkedIn/iu,
+  // «сессия LinkedIn в браузере не авторизована», «на странице LinkedIn браузер не авторизован»
+  new RegExp(String.raw`LinkedIn\s+${inBrowser}(?:браузер\s+)?не\s*авторизован`, 'iu'),
+  // «нет входа в LinkedIn», «нет активной сессии LinkedIn»
+  /(?<![а-яё])нет\s+(?:активн[а-я]+\s+|действующ[а-я]+\s+)?(?:входа|сессии|авторизации)\s+(?:(?:в|на)\s+)?(?:аккаунт[а-я]*\s+)?LinkedIn/iu,
+  // «активной сессии LinkedIn нет», «входа в LinkedIn в браузере нет»
+  new RegExp(String.raw`(?:сессии|входа|авторизации)\s+(?:(?:в|на)\s+)?LinkedIn\s+${inBrowser}нет(?![а-яё])`, 'iu'),
+];
+const guestPage = /(?<!не\s)(?<!не\s+в\s)(?<![а-яё])гостев[а-я]+\s+(?:\([^)]*\)\s*)?(?:режим|страниц|верси)/iu;
+
+/** Whether a `manual` note says that the LinkedIn session was not signed in. Conservative: a doubt is a «no». */
+export function saysLinkedinSignedOut(note: string | null): boolean {
+  if (!note) return false;
+  if (signedOutPhrases.some((phrase) => phrase.test(note))) return true;
+  // LinkedIn's guest page: the same sentence names LinkedIn or shows its guest header.
+  return note.split(/[.!?;]\s+/u).some((sentence) => guestPage.test(sentence) && /LinkedIn|Join now/iu.test(sentence));
 }
 
 // ── Job-Tracker channel ──

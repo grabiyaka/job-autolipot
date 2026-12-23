@@ -59,6 +59,9 @@ export type TrackerHandoffInput = Readonly<{ reason: string; agentName: string; 
 /** `handed_off` (200, also on a repeat); `not_found` (404): the job is no longer in To Apply. */
 export type TrackerHandoffResult = 'handed_off' | 'not_found';
 
+/** `returned` (200, also when it was not handed off); `not_found` (404): deleted, converted or not the token user's. */
+export type TrackerHandoffCancelResult = 'returned' | 'not_found';
+
 /** `deleted` (200); `not_found` (404): already deleted or not the token user's. */
 export type TrackerRemoveResult = 'deleted' | 'not_found';
 
@@ -89,6 +92,8 @@ export interface JobTrackerClient {
   listToApply(cursor?: string | null): Promise<TrackerToApplyPage>;
   /** Moves the job from To Apply to the owner's Manual Apply list in JT. */
   handOff(trackerJobId: string, input: TrackerHandoffInput): Promise<TrackerHandoffResult>;
+  /** Returns a handed-off job from Manual Apply to To Apply (`DELETE /api/ai/jobs/:id/handoff`). */
+  cancelHandoff(trackerJobId: string): Promise<TrackerHandoffCancelResult>;
   /** Deletes a To Apply row whose vacancy is closed on the job board (`DELETE /api/ai/jobs/:id`). */
   removeJob(trackerJobId: string): Promise<TrackerRemoveResult>;
   /** Turns the To Apply row into an APPLIED Application; call only after a real submit. */
@@ -171,6 +176,8 @@ export interface TrackerApplyApi {
    * page with the reason and the form's link, and stops listing it in To Apply. JT failures are thrown.
    */
   handOff(ownerId: string, trackerJobId: string, details: Readonly<{ reason: string; applyUrl?: string | null }>): Promise<TrackerHandoffResult>;
+  /** The job was handed off by mistake: JT returns it from Manual Apply to To Apply. JT failures are thrown. */
+  cancelHandoff(ownerId: string, trackerJobId: string): Promise<TrackerHandoffCancelResult>;
   /** The vacancy is closed on the job board: JT deletes the job from To Apply. JT failures are thrown. */
   removeJob(ownerId: string, trackerJobId: string): Promise<TrackerRemoveResult>;
   /** False when JOB_TRACKER_URL / JOB_TRACKER_TOKEN are not set. */

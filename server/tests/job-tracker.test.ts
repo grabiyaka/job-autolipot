@@ -129,6 +129,10 @@ describe('Job-Tracker plugin against a fake JT server', () => {
     expect(seen[1]).toMatchObject({ method: 'POST', url: '/api/ai/jobs/jt%2F1/handoff' });
     expect(JSON.parse(seen[1]!.body)).toEqual(input);
     await expect(client().handOff('gone', input)).resolves.toBe('not_found');
+
+    await expect(client().cancelHandoff('jt/1')).resolves.toBe('returned');
+    expect(seen.at(-1)).toMatchObject({ method: 'DELETE', url: '/api/ai/jobs/jt%2F1/handoff', body: '' });
+    await expect(client().cancelHandoff('gone')).resolves.toBe('not_found');
   });
 
   it('appends an evaluation with PATCH', async () => {
