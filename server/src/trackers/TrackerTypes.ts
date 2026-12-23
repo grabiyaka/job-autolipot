@@ -179,14 +179,16 @@ export interface TrackerApplyApi {
 
 // ── Commands from the Job-Tracker page (the bot polls them, docs/job-tracker-remote.md) ──
 
-export const autopilotCommandKinds = ['run', 'stop', 'searchAdd', 'searchToggle', 'searchDelete'] as const;
+export const autopilotCommandKinds = [
+  'run', 'stop', 'searchAdd', 'searchToggle', 'searchDelete', 'answerQuestions', 'scheduleSet', 'scheduleDelete',
+] as const;
 export type AutopilotCommandKind = typeof autopilotCommandKinds[number];
 export const autopilotCommandStatuses = ['queued', 'running', 'done', 'failed', 'cancelled'] as const;
 export type AutopilotCommandStatus = typeof autopilotCommandStatuses[number];
 
 /**
  * A command the owner queued on JT's autopilot page. `task` and `options` are what JT checked; the bot
- * checks them again before running. `payload` carries a search command's fields (`{}` for run and stop).
+ * checks them again before running. `payload` carries the fields of the other commands (`{}` for run and stop).
  * `output` is plain text, no HTML.
  */
 export type AutopilotCommand = Readonly<{
@@ -221,6 +223,40 @@ export type HuntSearchSnapshot = Readonly<{
 /** JT keeps at most this many searches in the snapshot. */
 export const huntSearchSnapshotLimit = 200;
 
+/** An open question of a job that still needs input, as JT's page shows it. */
+export type AgentQuestionSnapshot = Readonly<{
+  id: string;
+  applicationId: string;
+  jobId: string;
+  trackerJobId: string | null;
+  jobTitle: string;
+  company: string;
+  applyUrl: string | null;
+  text: string;
+  createdAt: string;
+}>;
+
+/** One cron schedule of the bot (one per task). */
+export type ScheduleSnapshot = Readonly<{
+  id: string;
+  task: string;
+  cron: string;
+  timezone: string;
+  enabled: boolean;
+  options: object;
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+  lastStatus: 'running' | 'ok' | 'error' | 'aborted' | 'busy' | null;
+  lastSummary: string | null;
+}>;
+
+/** Whether the agent's browser is signed in to LinkedIn. */
+export type LinkedinSnapshot = Readonly<{ status: 'ok' | 'signed_out' | 'unknown'; checkedAt: string | null }>;
+
+/** JT keeps at most this many questions and schedules in the snapshots. */
+export const agentQuestionSnapshotLimit = 200;
+export const scheduleSnapshotLimit = 20;
+
 /** Body of `POST /api/ai/autopilot/poll`: the bot's heartbeat with what it runs now. */
 export type AutopilotHeartbeat = Readonly<{
   /** True only on the first poll after the bot started: JT fails the commands left `running`. */
@@ -230,6 +266,10 @@ export type AutopilotHeartbeat = Readonly<{
   detail: string | null;
   /** The owner's agent searches; left out, JT keeps the snapshot it has. */
   searches?: readonly HuntSearchSnapshot[];
+  /** Open questions, schedules and the LinkedIn login; each left out keeps what JT has. */
+  questions?: readonly AgentQuestionSnapshot[];
+  schedules?: readonly ScheduleSnapshot[];
+  linkedin?: LinkedinSnapshot;
 }>;
 
 /** Body of `PATCH /api/ai/autopilot/commands/:id`; `appendOutput` goes after the text already there. */

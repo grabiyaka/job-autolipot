@@ -67,25 +67,28 @@ async function main(): Promise<void> {
     const remote = tracker
       ? new TrackerCommandPoller(createAutopilotCommandClient(tracker), {
         run: (task, options) => bot.runReported(task, 'manual', options),
-        stop: () => bot.runner.stop(),
+        stop: () => bot.stop(),
         active: () => bot.runner.active,
         progressText: () => bot.runner.progressText(),
-      }, { owner, service: app.searches }, { out: consoleOutput, pause, now: () => new Date() })
+      }, { owner, service: app.searches }, {
+        owner, applications: app.applications, schedules: app.schedules,
+        refill: { start: (job) => bot.refill(job), waitText: () => bot.refillWait() },
+        replan: () => bot.scheduler.refresh(),
+      }, { out: consoleOutput, pause, now: () => new Date() })
       : null;
     if (!remote) consoleOutput.warn('Job-Tracker не настроен (JOB_TRACKER_URL, JOB_TRACKER_TOKEN): команды со страницы Job-Tracker выключены.');
 
     const stop = (signal: string) => {
       if (shutdown.signal.aborted) return;
       consoleOutput.warn(`${signal}: останавливаю бота, текущая задача дописывает шаг…`);
-      bot.scheduler.stop();
-      bot.runner.stop();
+      bot.shutdown();
       shutdown.abort();
     };
     process.once('SIGINT', () => stop('SIGINT'));
     process.once('SIGTERM', () => stop('SIGTERM'));
 
     await bot.registerCommands();
-    await bot.scheduler.refresh();
+    await bot.resume();
     const next = bot.scheduler.nextAt;
     console.log(`Бот запущен для ${owner.email}; чат ${settings.chatId}; ближайший запуск по расписанию: ${next ? next.toISOString() : 'нет'}.`);
     await Promise.all([bot.poll(shutdown.signal, pause), remote?.poll(shutdown.signal)]);

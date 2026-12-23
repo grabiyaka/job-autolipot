@@ -16,13 +16,13 @@ import {
 } from './ApplicationRules.js';
 import type { AgentAnswer, FillOutcome, SubmitFreshOutcome } from './ApplicationRules.js';
 import type {
-  AnswerReport, ApplicationApi, ApplicationDetails, ApplicationStatus, ApplicationView, FillLine, FillOptions, FillReport, FillStop,
-  PendingView, QuestionView, SubmitReport, SubmittedView, TrackerMarkOutcome, TrackerResend,
+  AnswerReport, ApplicationApi, ApplicationDetails, ApplicationStatus, ApplicationView, AwaitedQuestion, FillLine, FillOptions, FillReport, FillStop,
+  PendingView, QuestionView, RefillJob, SubmitReport, SubmittedView, TrackerMarkOutcome, TrackerResend,
 } from './ApplicationTypes.js';
 
 export { applicationKinds, applicationStatuses, questionStatuses } from './ApplicationTypes.js';
 export type {
-  ApplicationDetails, ApplicationKind, ApplicationStatus, ApplicationView, FilledField, FillReport, QuestionView, SubmitReport, SubmittedView,
+  ApplicationDetails, ApplicationKind, ApplicationStatus, ApplicationView, AwaitedQuestion, FilledField, FillReport, QuestionView, RefillJob, SubmitReport, SubmittedView,
 } from './ApplicationTypes.js';
 
 /** An attempt with what only this domain needs: the agent session, the job's Job-Tracker link and the mark's channel. */
@@ -590,6 +590,22 @@ export class ApplicationService implements ApplicationApi {
       }
     }
     return { question: (await this.applications.findQuestion(ownerId, questionId))!, remaining, requeued };
+  }
+
+  awaitedQuestions(ownerId: string, limit: number): Promise<AwaitedQuestion[]> {
+    return this.applications.awaitedQuestions(ownerId, limit);
+  }
+
+  awaitingRefill(ownerId: string): Promise<RefillJob[]> {
+    return this.applications.awaitingRefill(ownerId);
+  }
+
+  dropRefill(ownerId: string, jobId: string): Promise<void> {
+    return this.applications.markQuestionsUsed(ownerId, jobId);
+  }
+
+  restoreRefill(ownerId: string, jobId: string): Promise<void> {
+    return this.applications.markQuestionsAnswered(ownerId, jobId);
   }
 
   async pending(ownerId: string): Promise<PendingView> {

@@ -3,11 +3,11 @@ import { ApplicationError } from '../../framework/core/errors.js';
 import type { Clock } from '../../framework/core/runtime.js';
 import type { CronCalendar } from './ScheduleTypes.js';
 import type { ScheduleRepository } from './ScheduleRepository.js';
-import { normalizeCron, requireTask, summaryText, taskOptions } from './ScheduleRules.js';
+import { MISSED_RUN_MAX_MS, normalizeCron, requireTask, summaryText, taskOptions, uncoveredSince } from './ScheduleRules.js';
 import type { PipelineTask, TaskOptions, TaskRunStatus, TaskTrigger } from './ScheduleRules.js';
 
 export {
-  DEFAULT_SCHEDULE_TIMEZONE, DEFAULT_TASK_MINUTES, isPipelineTask, pipelineTasks, taskOptions, taskRunStatuses, taskTriggers,
+  DEFAULT_SCHEDULE_TIMEZONE, DEFAULT_TASK_MINUTES, EARLY_WAKE_MS, isPipelineTask, pipelineTasks, taskOptions, taskRunStatuses, taskTriggers,
 } from './ScheduleRules.js';
 export type { PipelineTask, TaskOptions, TaskRunStatus, TaskTrigger } from './ScheduleRules.js';
 
@@ -22,8 +22,12 @@ export type Schedule = Readonly<{
   lastStatus: TaskRunStatus | null;
   lastSummary: string | null;
   createdAt: string;
+  /** The owner's last edit (settings, on/off); a run does not change it. */
   updatedAt: string;
 }>;
+
+/** A planned time that passed without a run; `skip` — too long ago to be caught up. */
+export type MissedRun = Readonly<{ at: Date; skip: boolean }>;
 
 /** A schedule with its next run from now; null when it is off or the expression never fires again. */
 export type ScheduleView = Schedule & Readonly<{ nextRunAt: string | null }>;
@@ -39,7 +43,7 @@ export type TaskRun = Readonly<{
   summary: string | null;
 }>;
 
-export type NewSchedule = Readonly<{ task: PipelineTask; cron: string; timezone: string; options: TaskOptions }>;
+export type NewSchedule = Readonly<{ task: PipelineTask; cron: string; timezone: string; options: TaskOptions; enabled?: boolean }>;
 export type NewTaskRun = Readonly<{
   task: PipelineTask; trigger: TaskTrigger; scheduleId: string | null; startedAt: Date; status: TaskRunStatus;
   finishedAt?: Date; summary?: string | null;
@@ -47,7 +51,7 @@ export type NewTaskRun = Readonly<{
 export type FinishedTaskRun = Readonly<{ status: TaskRunStatus; finishedAt: Date; summary: string | null }>;
 
 export type ScheduleSettings = Readonly<{ timezone: string }>;
-export type SchedulePut = Readonly<{ task: string; cron: string; options?: Readonly<Record<string, unknown>>; timezone?: string }>;
+export type SchedulePut = Readonly<{ task: string; cron: string; options?: Readonly<Record<string, unknown>>; timezone?: string; enabled?: boolean }>;
 
 /**
  * The owner's schedules (one per task) and the history of task runs. Every query is scoped to the owner;
@@ -70,7 +74,7 @@ export class ScheduleService {
 
   /**
    * Creates the task's schedule (switched off until the owner turns it on) or replaces its cron and
-   * options; a replaced schedule keeps whether it was on.
+   * options; a replaced schedule keeps whether it was on. `enabled`, when given, is saved in the same write.
    */
   async put(actor: Actor, input: SchedulePut): Promise<Readonly<{ schedule: ScheduleView; created: boolean }>> {
     const task = requireTask(input.task);
@@ -78,7 +82,9 @@ export class ScheduleService {
     const timezone = input.timezone?.trim() || this.settings.timezone;
     const problem = this.calendar.check(cron, timezone);
     if (problem) throw new ApplicationError('INVALID_CRON', problem, 400);
-    const fields: NewSchedule = { task, cron, timezone, options: taskOptions(task, input.options ?? {}) };
+    const fields: NewSchedule = {
+      task, cron, timezone, options: taskOptions(task, input.options ?? {}), ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+    };
     const { schedule, created } = await this.schedules.upsert(actor.id, fields);
     return { schedule: this.view(schedule, this.clock.now()), created };
   }
@@ -109,8 +115,26 @@ export class ScheduleService {
     return schedule.enabled ? this.calendar.next(schedule.cron, schedule.timezone, after) : null;
   }
 
+  /**
+   * The latest planned time up to `now` that no run has covered since the owner's last edit; null when there is
+   * none. When every such time is older than MISSED_RUN_MAX_MS, the first of them comes back with `skip`.
+   */
+  missedRun(schedule: Schedule, now: Date): MissedRun | null {
+    const since = uncoveredSince(schedule);
+    const first = this.nextRun(schedule, since);
+    if (!first || first > now) return null;
+    let latest: Date | null = null;
+    let next = this.nextRun(schedule, new Date(Math.max(since.getTime(), now.getTime() - MISSED_RUN_MAX_MS - 1)));
+    while (next && next <= now) {
+      latest = next;
+      next = this.nextRun(schedule, next);
+    }
+    return latest ? { at: latest, skip: false } : { at: first, skip: true };
+  }
+
   // ── Task runs ──
 
+  /** A run from a schedule becomes its last run (`running`) at once: a crash does not make its planned time look missed. */
   async startRun(actor: Actor, task: PipelineTask, trigger: TaskTrigger, scheduleId: string | null): Promise<TaskRun> {
     return this.schedules.createRun(actor.id, { task, trigger, scheduleId, startedAt: this.clock.now(), status: 'running' });
   }

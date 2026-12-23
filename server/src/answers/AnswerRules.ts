@@ -1,7 +1,7 @@
 import { ApplicationError } from '../../framework/core/errors.js';
 
 export const QUESTION_MAX_LENGTH = 500;
-export const ANSWER_MAX_LENGTH = 4000;
+export const ANSWER_MAX_LENGTH = 5000;
 
 /**
  * Words that only shape a question. Negations (not, no, never, without) and numbers are meaning,

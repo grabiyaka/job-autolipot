@@ -1,9 +1,9 @@
 import type { PrismaClient, Prisma } from '../../generated/prisma/client.js';
-import type { ApplicationKind, ApplicationStatus, FilledField, QuestionView, StoredApplication } from './ApplicationService.js';
+import type { ApplicationKind, ApplicationStatus, AwaitedQuestion, FilledField, QuestionView, RefillJob, StoredApplication } from './ApplicationService.js';
 
 const withJob = { job: { select: { title: true, company: true, url: true, trackerId: true, status: true, userId: true } } } as const;
 type ApplicationRecord = Prisma.ApplicationGetPayload<{ include: typeof withJob }>;
-const questionWithJob = { application: { select: { jobId: true, applyUrl: true, job: { select: { title: true, company: true, url: true } } } } } as const;
+const questionWithJob = { application: { select: { jobId: true, applyUrl: true, job: { select: { title: true, company: true, url: true, trackerId: true } } } } } as const;
 type QuestionRecord = Prisma.QuestionGetPayload<{ include: typeof questionWithJob }>;
 
 /** `result` keeps the agent's answer as JSON; only `filled` and `summary` are read back. */
@@ -184,6 +184,41 @@ export class ApplicationRepository {
     await this.prisma.question.updateMany({
       where: { status: 'answered', application: { jobId, job: { userId: ownerId } } }, data: { status: 'used' },
     });
+  }
+
+  /** The opposite for a fill that was cut short: its job, queued again, still awaits the refill. */
+  async markQuestionsAnswered(ownerId: string, jobId: string): Promise<void> {
+    await this.prisma.question.updateMany({
+      where: { status: 'used', answer: { not: null }, application: { jobId, status: 'needs_input', job: { userId: ownerId, status: 'queued' } } },
+      data: { status: 'answered' },
+    });
+  }
+
+  async awaitedQuestions(ownerId: string, limit: number): Promise<AwaitedQuestion[]> {
+    const records = await this.prisma.question.findMany({
+      where: { status: 'open', application: { job: { userId: ownerId, status: 'needs_input' } } },
+      include: questionWithJob, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], take: limit,
+    });
+    return records.map((record) => ({ ...toQuestion(record), trackerJobId: record.application.job.trackerId }));
+  }
+
+  /**
+   * A fill marks the job's answered questions `used` as it starts, so a queued job with `answered` ones and
+   * none open in that attempt has not been filled since the answers.
+   */
+  async awaitingRefill(ownerId: string): Promise<RefillJob[]> {
+    const records = await this.prisma.question.findMany({
+      where: {
+        status: 'answered',
+        application: { status: 'needs_input', questions: { none: { status: 'open' } }, job: { userId: ownerId, status: 'queued' } },
+      },
+      include: questionWithJob, orderBy: [{ answeredAt: 'asc' }, { id: 'asc' }],
+    });
+    const jobs = new Map<string, RefillJob>();
+    for (const { application } of records) {
+      jobs.set(application.jobId, { jobId: application.jobId, jobTitle: application.job.title, company: application.job.company });
+    }
+    return [...jobs.values()];
   }
 
   /** Open questions of a job that was rejected by hand are not asked any more. */

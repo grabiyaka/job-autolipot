@@ -96,6 +96,17 @@ export function storedOptions(task: PipelineTask, raw: string | null): TaskOptio
   }
 }
 
+/** A planned time missed longer ago than this is skipped, not caught up. */
+export const MISSED_RUN_MAX_MS = 6 * 60 * 60_000;
+/** The scheduler's timer may wake this much before the planned time: a run started then covers it. */
+export const EARLY_WAKE_MS = 1000;
+
+/** Planned times after this moment are not covered by a run yet and were planned with the current settings. */
+export function uncoveredSince(schedule: Readonly<{ updatedAt: string; lastRunAt: string | null }>): Date {
+  const edited = Date.parse(schedule.updatedAt);
+  return new Date(schedule.lastRunAt ? Math.max(edited, Date.parse(schedule.lastRunAt) + EARLY_WAKE_MS) : edited);
+}
+
 /** Five fields separated by single spaces, so "0  9 * * *" and "0 9 * * *" are one schedule. */
 export function normalizeCron(cron: string): string {
   const fields = cron.trim().split(/\s+/).filter(Boolean);

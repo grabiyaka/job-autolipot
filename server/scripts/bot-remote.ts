@@ -5,8 +5,11 @@ import { agentSiteLabel, agentSourceId } from '../src/searches/AgentSites.js';
 import type { Search, SearchInput, SearchRun, SearchService } from '../src/searches/SearchService.js';
 import { huntSearchSnapshotLimit, TrackerError } from '../src/trackers/TrackerTypes.js';
 import type {
-  AutopilotCommand, AutopilotCommandClient, AutopilotCommandUpdate, AutopilotHeartbeat, HuntSearchSnapshot,
+  AgentQuestionSnapshot, AutopilotCommand, AutopilotCommandClient, AutopilotCommandUpdate, AutopilotHeartbeat, HuntSearchSnapshot, LinkedinSnapshot,
+  ScheduleSnapshot,
 } from '../src/trackers/TrackerTypes.js';
+import { answerQuestions, deleteSchedule, questionSnapshots, scheduleSnapshots, setSchedule, SnapshotFeed } from './bot-remote-page.js';
+import type { CommandResult, RemotePage } from './bot-remote-page.js';
 import { reportPlainText } from './bot-runtime.js';
 import type { TaskOutcome } from './bot-runtime.js';
 import type { PipelineOutput } from './pipeline-tasks.js';
@@ -21,7 +24,8 @@ import type { PipelineOutput } from './pipeline-tasks.js';
 export type RemoteRunner = Readonly<{
   /** Runs the task as a manual one; the report goes to Telegram too. Never awaited inside the poll loop. */
   run(task: PipelineTask, options: TaskOptions): Promise<TaskOutcome>;
-  stop(): string | null;
+  /** /stop: the task it aborted (null when idle) and what it took off the waiting queue. */
+  stop(): Promise<Readonly<{ task: string | null; dropped: readonly string[] }>>;
   /** The running task and its start; null when idle. */
   active(): Readonly<{ task: string; startedAt: Date }> | null;
   /** Stage and last step of the running task (plain text), as /status shows it. */
@@ -41,6 +45,8 @@ export type RemoteCommandSettings = Readonly<{
   maxBackoffMs?: number;
   /** The search snapshot goes to JT at least this often, ms (60 s); also at startup and after every search command. */
   searchesEveryMs?: number;
+  /** The same for the questions and the schedules, ms (60 s); a changed snapshot goes with the next poll. */
+  snapshotsEveryMs?: number;
   /** Attempts of the final update of a command before it is left to JT (the next bot start fails it). */
   finishAttempts?: number;
 }>;
@@ -128,14 +134,21 @@ export class TrackerCommandPoller {
   private disabled = false;
   /** When the search snapshot last reached JT; null — not yet, or a search command changed it since. */
   private searchesSentAt: number | null = null;
+  private readonly questions: SnapshotFeed<AgentQuestionSnapshot[]>;
+  private readonly schedules: SnapshotFeed<ScheduleSnapshot[]>;
 
   constructor(
     private readonly client: AutopilotCommandClient,
     private readonly runner: RemoteRunner,
     private readonly searches: RemoteSearches,
+    private readonly page: RemotePage,
     private readonly runtime: Readonly<{ out: PipelineOutput; pause: Pause; now: () => Date }>,
     private readonly settings: RemoteCommandSettings = {},
-  ) {}
+  ) {
+    const every = settings.snapshotsEveryMs ?? 60_000;
+    this.questions = new SnapshotFeed(() => questionSnapshots(page), every);
+    this.schedules = new SnapshotFeed(() => scheduleSnapshots(page), every);
+  }
 
   /** True after 401/403: the token lacks `ai:autopilot`, polling stopped for this process. */
   get off(): boolean {
@@ -159,7 +172,7 @@ export class TrackerCommandPoller {
         if (failing) this.runtime.out.line('Job-Tracker: связь восстановлена, команды со страницы снова принимаются.');
         failing = false;
         delay = interval;
-        // After a search command the new snapshot goes at once.
+        // After a command that changed a snapshot the new one goes at once.
         if (again) continue;
       } catch (error) {
         if (signal.aborted) return;
@@ -180,35 +193,96 @@ export class TrackerCommandPoller {
 
   /**
    * One heartbeat; a command that came with it is handled (a run is started, not awaited).
-   * True when a search command changed the searches: the caller polls again at once with the new snapshot.
+   * True when the command changed searches, questions or schedules: the caller polls again at once with the new snapshot.
    */
   async pollOnce(signal?: AbortSignal): Promise<boolean> {
     const heartbeat = await this.heartbeat();
     const command = await this.client.poll(heartbeat, signal);
     // JT has seen the startup flag and the snapshot only once the request went through.
     this.startup = false;
-    if (heartbeat.searches) this.searchesSentAt = this.runtime.now().getTime();
+    const now = this.runtime.now();
+    if (heartbeat.searches) this.searchesSentAt = now.getTime();
+    if (heartbeat.questions) this.questions.delivered([...heartbeat.questions], now);
+    if (heartbeat.schedules) this.schedules.delivered([...heartbeat.schedules], now);
     if (!command) return false;
-    if (command.kind === 'searchAdd' || command.kind === 'searchToggle' || command.kind === 'searchDelete') {
-      await this.searchCommand(command);
-      this.searchesSentAt = null;
-      return true;
+    switch (command.kind) {
+      case 'searchAdd':
+      case 'searchToggle':
+      case 'searchDelete':
+        await this.searchCommand(command);
+        this.searchesSentAt = null;
+        return true;
+      case 'answerQuestions':
+        await this.pageCommand(command, () => answerQuestions(this.page, command.payload));
+        return true;
+      case 'scheduleSet':
+        await this.pageCommand(command, () => setSchedule(this.page, command.payload));
+        return true;
+      case 'scheduleDelete':
+        await this.pageCommand(command, () => deleteSchedule(this.page, command.payload));
+        return true;
+      case 'run':
+      case 'stop':
+        await this.handle(command);
+        return false;
+      default:
+        // A newer Job-Tracker may know more kinds than this bot.
+        await this.finish((command as AutopilotCommand).id, {
+          status: 'failed', appendOutput: `Команда «${String((command as AutopilotCommand).kind)}» не поддерживается: обновите job-autopilot.`,
+        });
+        return false;
     }
-    await this.handle(command);
-    return false;
+  }
+
+  /** Questions and schedules: at once, even while a task runs; both snapshots go with the next poll, changed or not. */
+  private async pageCommand(command: AutopilotCommand, action: () => Promise<CommandResult>): Promise<void> {
+    let result: CommandResult;
+    try {
+      result = await action();
+    } catch (error) {
+      result = { status: 'failed', appendOutput: message(error) };
+    }
+    this.questions.renew();
+    this.schedules.renew();
+    await this.finish(command.id, result);
   }
 
   private async heartbeat(): Promise<AutopilotHeartbeat> {
     const active = this.runner.active();
     const detail = active ? this.runner.progressText() : null;
     const searches = this.searchesDue() ? await this.searchSnapshot() : null;
+    const questions = await this.snapshot('вопросов', this.questions);
+    const schedules = await this.snapshot('расписаний', this.schedules);
+    const linkedin = this.linkedin();
     return {
       startup: this.startup,
       runningTask: active?.task ?? null,
       runningSince: active?.startedAt.toISOString() ?? null,
       detail: detail && detail.length > detailMaxLength ? `${detail.slice(0, detailMaxLength - 1)}…` : detail,
       ...(searches ? { searches } : {}),
+      ...(questions ? { questions } : {}),
+      ...(schedules ? { schedules } : {}),
+      ...(linkedin ? { linkedin } : {}),
     };
+  }
+
+  /** The feed's value when it is due; null (nothing this time) also when the database fails. */
+  private async snapshot<T>(name: string, feed: SnapshotFeed<T>): Promise<T | null> {
+    try {
+      return await feed.due(this.runtime.now());
+    } catch (error) {
+      this.runtime.out.warn(`Job-Tracker: снимок ${name} не собран — ${message(error)}`);
+      return null;
+    }
+  }
+
+  private linkedin(): LinkedinSnapshot | null {
+    try {
+      return this.page.linkedin?.() ?? null;
+    } catch (error) {
+      this.runtime.out.warn(`Job-Tracker: статус LinkedIn не получен — ${message(error)}`);
+      return null;
+    }
   }
 
   private searchesDue(): boolean {
@@ -266,8 +340,9 @@ export class TrackerCommandPoller {
 
   private async handle(command: AutopilotCommand): Promise<void> {
     if (command.kind === 'stop') {
-      const task = this.runner.stop();
-      await this.finish(command.id, { status: 'done', appendOutput: task ? `Остановлено: ${task}` : 'Ничего не запущено' });
+      const { task, dropped } = await this.runner.stop();
+      const queue = dropped.length ? `\nСнято с очереди: ${dropped.join('; ')}` : '';
+      await this.finish(command.id, { status: 'done', appendOutput: `${task ? `Остановлено: ${task}` : 'Ничего не запущено'}${queue}` });
       return;
     }
     const request = runRequest(command);
