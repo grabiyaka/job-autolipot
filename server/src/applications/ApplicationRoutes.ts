@@ -88,7 +88,7 @@ export function registerApplicationRoutes(server: FastifyInstance, applications:
     schema: {
       tags, summary: 'Ответить на вопрос агента: ответ идёт в банк, после последнего ответа вакансия снова в очереди',
       params: idParams,
-      body: { type: 'object', additionalProperties: false, required: ['answer'], properties: { answer: { type: 'string', minLength: 1, maxLength: 4000 } } },
+      body: { type: 'object', additionalProperties: false, required: ['answer'], properties: { answer: { type: 'string', minLength: 1, maxLength: 5000 } } },
       response: { 200: answerReportSchema, ...errors },
     },
   }, controller.answer);

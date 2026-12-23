@@ -37,6 +37,12 @@ export type QuestionView = Readonly<{
   answeredAt: string | null;
 }>;
 
+/** An open question of a job that still needs input, with the job's Job-Tracker id. */
+export type AwaitedQuestion = QuestionView & Readonly<{ trackerJobId: string | null }>;
+
+/** A job put back to queued by the owner's answers whose form was not filled since. */
+export type RefillJob = Readonly<{ jobId: string; jobTitle: string; company: string }>;
+
 export type ApplicationView = Readonly<{
   id: string;
   jobId: string;
@@ -163,6 +169,14 @@ export interface ApplicationApi {
   reject(ownerId: string, applicationId: string): Promise<ApplicationView>;
   /** Saves the answer to the bank; once all questions of the attempt are answered, the job is queued again. */
   answerQuestion(ownerId: string, questionId: string, answer: string, origin: 'manual' | 'telegram'): Promise<AnswerReport>;
+  /** Open questions whose job is still `needs_input`, oldest first (for the Job-Tracker page). */
+  awaitedQuestions(ownerId: string, limit: number): Promise<AwaitedQuestion[]>;
+  /** Jobs queued by the owner's answers and not filled since, in the order they were answered. */
+  awaitingRefill(ownerId: string): Promise<RefillJob[]>;
+  /** The owner stopped the refill before it started: the job stays queued for the next apply run, nothing starts by itself. */
+  dropRefill(ownerId: string, jobId: string): Promise<void>;
+  /** The bot was shut down in the middle of a refill: the job, if it is queued again, awaits its refill once more. */
+  restoreRefill(ownerId: string, jobId: string): Promise<void>;
   /** Attempts waiting for ✅, open questions and attempts to apply to by hand. */
   pending(ownerId: string): Promise<PendingView>;
   /** Remembers the Telegram message a question was sent in, so a reply to it finds the question. */

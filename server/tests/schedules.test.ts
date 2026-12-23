@@ -108,6 +108,42 @@ describe('ScheduleService on SQLite', () => {
     expect(service.nextRun(off, now)).toBeNull();
   });
 
+  it('saves `enabled` in the same write when it is given', async () => {
+    const created = await service.put(owner, { task: 'hunt', cron: '0 9 * * *', enabled: true });
+    expect(created.schedule).toMatchObject({ enabled: true, nextRunAt: '2026-11-05T09:00:00.000Z' });
+    const replaced = await service.put(owner, { task: 'hunt', cron: '0 10 * * *', enabled: false });
+    expect(replaced.schedule).toMatchObject({ id: created.schedule.id, cron: '0 10 * * *', enabled: false });
+    await expect(service.put(owner, { task: 'hunt', cron: 'x', enabled: true })).rejects.toMatchObject({ code: 'INVALID_CRON' });
+    expect(await service.find(owner, created.schedule.id)).toMatchObject({ cron: '0 10 * * *', enabled: false });
+  });
+
+  it('a run does not count as an edit, and an older run does not replace a newer last run', async () => {
+    const { schedule } = await service.put(owner, { task: 'cycle', cron: '0 9 * * *', enabled: true });
+    const older = await service.startRun(owner, 'cycle', 'schedule', schedule.id);
+    now = at('2026-11-04T11:00:00Z');
+    const newer = await service.startRun(owner, 'cycle', 'schedule', schedule.id);
+    await service.finishRun(owner, newer.id, 'ok', 'новый');
+    await service.finishRun(owner, older.id, 'error', 'старый');
+    expect(await service.find(owner, schedule.id)).toMatchObject({
+      updatedAt: schedule.updatedAt, lastRunAt: '2026-11-04T11:00:00.000Z', lastStatus: 'ok', lastSummary: 'новый',
+    });
+  });
+
+  it('finds the latest missed run within 6 hours, after the last run and the last edit', async () => {
+    const { schedule } = await service.put(owner, { task: 'cycle', cron: '0 * * * *', enabled: true });
+    const missed = (change: Partial<typeof schedule>, time = '2026-11-04T10:30:00Z') =>
+      service.missedRun({ ...schedule, updatedAt: '2026-11-01T00:00:00.000Z', ...change }, at(time));
+    expect(missed({})).toEqual({ at: at('2026-11-04T10:00:00Z'), skip: false });
+    expect(missed({ lastRunAt: '2026-11-04T10:00:00.000Z' })).toBeNull();
+    // The timer woke half a second early: that run covers 10:00.
+    expect(missed({ lastRunAt: '2026-11-04T09:59:59.500Z' })).toBeNull();
+    expect(missed({ updatedAt: '2026-11-04T10:10:00.000Z' })).toBeNull();
+    expect(missed({ enabled: false })).toBeNull();
+    const daily = { cron: '0 4 * * *' };
+    expect(missed(daily, '2026-11-04T10:00:00Z')).toEqual({ at: at('2026-11-04T04:00:00Z'), skip: false });
+    expect(missed({ ...daily, lastRunAt: '2026-11-03T04:00:00.000Z' }, '2026-11-04T10:00:01Z')).toEqual({ at: at('2026-11-04T04:00:00Z'), skip: true });
+  });
+
   it('refuses a wrong cron, task or time zone', async () => {
     await expect(service.put(owner, { task: 'cycle', cron: '0 25 * * *' })).rejects.toMatchObject({ code: 'INVALID_CRON' });
     await expect(service.put(owner, { task: 'autosubmit', cron: '0 9 * * *' })).rejects.toMatchObject({ code: 'INVALID_TASK' });
