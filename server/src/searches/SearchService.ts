@@ -85,6 +85,11 @@ export type SearchRuntime = Readonly<{
   /** Waits between result pages; rejects when the signal aborts. */
   pause(ms: number, signal: AbortSignal): Promise<void>;
   random(): number;
+  /**
+   * Why a source cannot be collected now (LinkedIn without a login), or null. Asked once per run before the
+   * source's first search; its searches are then reported as skipped and the other sources go on.
+   */
+  sourceBlock?(sourceId: string, signal: AbortSignal): Promise<string | null>;
 }>;
 
 export type SearchRunOptions = Readonly<{ signal: AbortSignal; dryRun?: boolean }>;
@@ -183,11 +188,18 @@ export class SearchService {
   async runSaved(options: SearchRunOptions & Readonly<{ ownerId?: string; easyApplyOnly?: boolean }>): Promise<SearchRunReport[]> {
     const reports: SearchRunReport[] = [];
     const stoppedSources = new Map<string, string>();
+    const checkedSources = new Set<string>();
     const saved = (await this.searches.listEnabled(options.ownerId)).filter((search) => search.source !== agentSourceId);
     for (const search of saved) {
       if (options.signal.aborted) break;
       const source = this.registry.find((candidate) => candidate.id === search.source);
       const query = searchQuery({ ...search, easyApplyOnly: search.easyApplyOnly || (options.easyApplyOnly ?? false) });
+      if (source && !checkedSources.has(source.id)) {
+        checkedSources.add(source.id);
+        const blocked = await this.blockedSource(source, options.signal);
+        if (options.signal.aborted) break;
+        if (blocked) stoppedSources.set(source.id, blocked);
+      }
       const stopReason = stoppedSources.get(search.source);
       if (stopReason !== undefined) {
         reports.push({ ...this.emptyReport({ searchId: search.id, ownerId: search.ownerId, source: search.source, query }), stopped: 'error', error: `пропущен: ${stopReason}` });
@@ -221,7 +233,16 @@ export class SearchService {
     const source = this.registry.find((candidate) => candidate.id === fields.source);
     if (!source) throw new ApplicationError('UNKNOWN_SEARCH_SOURCE', 'Поиск через агента запускается задачей hunt (npm run hunt).', 400);
     const filter = { includeTitle: fields.includeTitle, excludeTitle: fields.excludeTitle };
-    return (await this.runTask({ searchId: null, ownerId, source, query: searchQuery(fields), filter }, options)).report;
+    const task: RunTask = { searchId: null, ownerId, source, query: searchQuery(fields), filter };
+    const blocked = await this.blockedSource(source, options.signal);
+    if (blocked) return { ...this.emptyReport({ searchId: null, ownerId, source: source.id, query: task.query }), stopped: 'error', error: `пропущен: ${blocked}` };
+    return (await this.runTask(task, options)).report;
+  }
+
+  private async blockedSource(source: JobSource, signal: AbortSignal): Promise<string | null> {
+    const blocked = await this.runtime.sourceBlock?.(source.id, signal) ?? null;
+    if (blocked) this.runtime.log.warn(`${source.id}: ${blocked}`);
+    return blocked;
   }
 
   private emptyReport(task: Pick<SearchRunReport, 'searchId' | 'ownerId' | 'source' | 'query'>): SearchRunReport {

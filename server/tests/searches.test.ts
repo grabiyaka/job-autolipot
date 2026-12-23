@@ -312,6 +312,24 @@ describe('Searches on SQLite', () => {
       expect(await service.runs(actor(owner), second.id)).toHaveLength(1);
     });
 
+    it('a blocked source is asked about once and skipped with the reason; the others are collected', async () => {
+      const owner = await freshOwner();
+      const linkedin = fakeSource('linkedin', { pages: [[card(1)]] });
+      const other = fakeSource('other', { pages: [[card(2)]] });
+      const asked: string[] = [];
+      const service = serviceWith(memoryJobs().jobs, [linkedin.source, other.source], {
+        sourceBlock: async (sourceId) => { asked.push(sourceId); return sourceId === 'linkedin' ? 'нет входа в LinkedIn' : null; },
+      });
+      await createInOrder(service, owner, [{ source: 'linkedin', keywords: 'a' }, { source: 'linkedin', keywords: 'b' }, { source: 'other', keywords: 'c' }]);
+      const reports = await service.runSaved({ ownerId: owner, signal: signal() });
+      expect(reports.map((report) => [report.source, report.stopped, report.error])).toEqual([
+        ['linkedin', 'error', 'пропущен: нет входа в LinkedIn'], ['linkedin', 'error', 'пропущен: нет входа в LinkedIn'], ['other', 'end', undefined],
+      ]);
+      expect(asked).toEqual(['linkedin', 'other']);
+      expect(linkedin.requested).toEqual([]);
+      expect(await service.runAdHoc(owner, { source: 'linkedin', keywords: 'a' }, { signal: signal() })).toMatchObject({ stopped: 'error', error: 'пропущен: нет входа в LinkedIn' });
+    });
+
     it('stops between searches on abort and reports a search whose source was removed', async () => {
       const owner = await freshOwner();
       const controller = new AbortController();
