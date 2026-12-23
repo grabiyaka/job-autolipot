@@ -51,7 +51,7 @@ home-server                                              racknerd
 
 ```bash
 npm run cli -- auth tokens create --name "job-autopilot" \
-  --scopes ai:profile:read,ai:jobs:read,ai:jobs:write,ai:jobs:evaluate,ai:applications:write --json
+  --scopes ai:profile:read,ai:jobs:read,ai:jobs:write,ai:jobs:evaluate,ai:applications:write,ai:autopilot --json
 ```
 
 Затем на home-server замени `JOB_TRACKER_TOKEN` в `.env` и перезапусти бота:
@@ -109,7 +109,7 @@ autopilot: found → оценка → queued ──▶ JT: To Apply ──▶ au
 Главный по вопросам, ответам, поискам и расписаниям — SQLite бота: JT хранит только последний снимок и очередь команд. Поэтому,
 пока бот выключен, страница показывает старый снимок, а команды ждут. Подробно — [job-tracker-remote.md](job-tracker-remote.md).
 
-Чтобы включить: JT с контрактом v1.2 на проде, токен с дополнительным `ai:autopilot` (в команде выше его нет),
+Включено на проде с 2026-12-22. Нужны: JT с контрактом v1.2 на проде, токен со scope `ai:autopilot` (команда выше),
 перезапуск бота. Порядок важен: старый JT отклоняет heartbeat с новыми полями (400).
 
 ## Проверка и диагностика
